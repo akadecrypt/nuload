@@ -1,0 +1,6 @@
+boto3
+fastapi
+uvicorn
+prometheus-client
+pydantic
+requests

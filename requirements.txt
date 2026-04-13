@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+httpx
+paramiko
+prometheus-client
+aiosqlite
+pydantic
+requests
