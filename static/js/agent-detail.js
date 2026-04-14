@@ -229,13 +229,17 @@ function buildRunHistory(runs) {
     const report = r.last_report;
     const elapsed = report?.elapsed_secs || 0;
     const durSecs = r.duration_secs || 3600;
-    const totalOps = report?.operations
-      ? Object.values(report.operations).reduce((s, o) => s + (o.total || 0), 0)
-      : 0;
+    const totalOps = typeof report?.total_ops === 'number'
+      ? report.total_ops
+      : (report?.operations
+        ? Object.values(report.operations).reduce((s, o) => s + (o.total || 0), 0)
+        : 0);
     const opsPerSec = elapsed > 0 ? (totalOps / elapsed).toFixed(1) : '0';
-    const totalErrors = report?.errors
-      ? Object.values(report.errors).reduce((s, v) => s + v, 0)
-      : 0;
+    const totalErrors = typeof report?.total_errors === 'number'
+      ? report.total_errors
+      : (report?.errors
+        ? Object.values(report.errors).reduce((s, v) => s + v, 0)
+        : 0);
     const pct = r.status === 'completed' ? 100
       : r.status === 'running' ? Math.min(99, Math.round((elapsed / durSecs) * 100))
       : 0;

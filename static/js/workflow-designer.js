@@ -1,4 +1,7 @@
-import { api, toast, confirmDelete } from './api.js';
+import { api, toast, confirmDelete, buildPagination, wirePagination } from './api.js';
+
+let _wfPage = 1;
+const WF_PER_PAGE = 15;
 
 const STEP_TYPES = {
   create_bucket:        { label: 'Create Bucket',       cat: 'bucket',  color: '#22a7f0', icon: '＋' },
@@ -54,138 +57,280 @@ let _selectedIdx = -1;
 let _editingWf = null;
 let _dragIdx = -1;
 let _pollTimer = null;
+let _wfSelected = new Set();
 
 function uid() {
   return 'step_' + Math.random().toString(36).slice(2, 10);
 }
 
-function renderList(container) {
-  container.innerHTML = `
-    <input type="text" class="search-bar" id="wf-search"
-      placeholder="Search workflows by name or description...">
-    <div class="card-grid" id="wf-list-grid">
-      <div class="empty-state"><h3>Loading workflows...</h3></div>
-    </div>`;
-  loadList(container);
-
-  const searchInput = container.querySelector('#wf-search');
-  if (searchInput) {
-    searchInput.addEventListener('input', () => {
-      const term = searchInput.value.toLowerCase();
-      container.querySelectorAll('.profile-card').forEach(card => {
-        card.style.display = card.textContent.toLowerCase().includes(term) ? '' : 'none';
-      });
-    });
+function updateWfSelectionUI(container) {
+  const info = container.querySelector('.list-select-info');
+  const bulk = container.querySelector('.list-bulk-actions');
+  const count = _wfSelected.size;
+  if (info) {
+    info.textContent = `${count} selected`;
+    info.classList.toggle('visible', count > 0);
+  }
+  if (bulk) bulk.classList.toggle('visible', count > 0);
+  container.querySelectorAll('.list-table tbody tr').forEach(row => {
+    const id = +row.dataset.wfId;
+    if (!id) return;
+    row.classList.toggle('row-selected', _wfSelected.has(id));
+    const cb = row.querySelector('.col-check input');
+    if (cb) cb.checked = _wfSelected.has(id);
+  });
+  const selectAll = container.querySelector('#wf-select-all');
+  if (selectAll) {
+    const total = container.querySelectorAll(
+      '.list-table tbody tr[data-wf-id]',
+    ).length;
+    selectAll.checked = count > 0 && count === total;
+    selectAll.indeterminate = count > 0 && count < total;
   }
 }
 
-async function loadList(container) {
-  const grid = container.querySelector('#wf-list-grid');
-  try {
-    const workflows = await api.workflows.list();
-    if (!workflows.length) {
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">
-        <h3>No workflows yet</h3>
-        <p>Create a workflow to design sequential S3 test scenarios.</p>
-      </div>`;
-      return;
-    }
-    grid.innerHTML = workflows.map(wf => {
-      const stepCount = wf.steps?.length || 0;
-      const badge = wf.status === 'running' ? 'badge-running'
-        : wf.status === 'completed' ? 'badge-completed'
-        : wf.status === 'failed' ? 'badge-failed'
-        : 'badge-idle';
-      const lastResult = wf.last_result || {};
-      const stepResults = lastResult.steps || [];
-      const passedCount = stepResults.filter(r => r.status === 'passed').length;
-      const failedCount = stepResults.filter(r => r.status === 'failed').length;
-      const totalMs = stepResults.reduce((s, r) => s + (r.elapsed_ms || 0), 0);
-      const elapsed = totalMs > 0 ? `${(totalMs / 1000).toFixed(1)}s` : '';
-      const agentHost = lastResult.agent_host || '';
-
-      const stepMeta = stepResults.length
-        ? `<span class="card-meta-item" style="color:var(--green)">${passedCount} passed</span>
-           ${failedCount ? `<span class="card-meta-item" style="color:var(--red)">${failedCount} failed</span>` : ''}
-           ${elapsed ? `<span class="card-meta-item">${elapsed}</span>` : ''}`
-        : '';
-
-      const opTypes = {};
-      for (const step of (wf.steps || [])) {
-        const meta = STEP_TYPES[step.type];
-        if (meta) opTypes[step.type] = (opTypes[step.type] || 0) + 1;
-      }
-      const opSummary = Object.entries(opTypes).map(([type, count]) => {
-        const meta = STEP_TYPES[type];
-        return `<span style="background:${meta.color};color:#fff;padding:1px 5px;border-radius:3px;font-size:10px;font-weight:600">${meta.icon} ${count}</span>`;
-      }).join(' ');
-
-      return `<div class="profile-card" data-id="${wf.id}" style="cursor:pointer">
-        <div class="flex justify-between items-center">
-          <div class="card-name">${wf.name}</div>
-          <span class="badge ${badge}">${wf.status}</span>
+function renderList(container) {
+  _wfSelected.clear();
+  container.innerHTML = `
+    <div class="list-page">
+      <div class="list-toolbar">
+        <div class="list-toolbar-left">
+          <input type="text" class="list-search" id="wf-search"
+            placeholder="Search workflows by name or description...">
+          <span class="list-select-info"></span>
+          <div class="list-bulk-actions">
+            <div class="list-divider"></div>
+            <button class="btn btn-xs btn-danger" id="wf-bulk-delete">Delete</button>
+          </div>
         </div>
-        <div class="card-desc">${wf.description || 'No description'}</div>
-        <div style="display:flex;gap:4px;flex-wrap:wrap;margin:4px 0">${opSummary}</div>
-        <div class="card-meta">
-          <span class="card-meta-item">${stepCount} step${stepCount !== 1 ? 's' : ''}</span>
-          ${stepMeta}
-          ${agentHost ? `<span class="card-meta-item">${agentHost}</span>` : ''}
+        <div class="list-toolbar-right">
+          <button class="btn btn-xs btn-primary" id="new-wf-btn">+ New Workflow</button>
         </div>
-        <div class="card-actions">
-          <button class="btn btn-sm btn-success" data-exec="${wf.id}" ${stepCount > 0 ? '' : 'disabled'}>Execute</button>
-          <button class="btn btn-sm btn-primary" data-edit="${wf.id}">Edit</button>
-          <button class="btn btn-sm btn-ghost" data-dup="${wf.id}">Duplicate</button>
-          <button class="btn btn-sm btn-danger" data-del="${wf.id}" data-del-name="${wf.name}">Delete</button>
-        </div>
-      </div>`;
-    }).join('');
+      </div>
+      <div class="list-table-wrap">
+        <table class="list-table" id="wf-table">
+          <thead>
+            <tr>
+              <th class="col-check">
+                <input type="checkbox" id="wf-select-all">
+              </th>
+              <th>Name</th>
+              <th>Cluster</th>
+              <th class="text-right">Steps</th>
+              <th class="col-status">Status</th>
+              <th class="text-right">Passed</th>
+              <th class="text-right">Failed</th>
+              <th class="text-right">Time</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="wf-tbody">
+            <tr><td colspan="9" class="list-empty">
+              <h3>Loading workflows...</h3></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="wf-pagination"></div>
+    </div>`;
 
-    grid.querySelectorAll('.profile-card[data-id]').forEach(card => {
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('button')) return;
-        window.location.hash = `workflow/${card.dataset.id}`;
+  _wfPage = 1;
+  loadList(container);
+
+  const search = container.querySelector('#wf-search');
+  if (search) {
+    search.addEventListener('input', () => {
+      const term = search.value.toLowerCase();
+      container.querySelectorAll('#wf-tbody tr').forEach(row => {
+        if (!row.dataset.wfId) return;
+        row.style.display =
+          row.textContent.toLowerCase().includes(term) ? '' : 'none';
       });
     });
-    grid.querySelectorAll('[data-edit]').forEach(b =>
-      b.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const wf = await api.workflows.get(b.dataset.edit);
-        openDesigner(container, wf);
-      })
-    );
-    grid.querySelectorAll('[data-exec]').forEach(b =>
-      b.addEventListener('click', (e) => {
-        e.stopPropagation();
-        window.location.hash = `workflow/${b.dataset.exec}`;
-      })
-    );
-    grid.querySelectorAll('[data-dup]').forEach(b =>
-      b.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const wf = await api.workflows.get(b.dataset.dup);
-        await api.workflows.create({
-          name: wf.name + ' (copy)',
-          description: wf.description,
-          steps: wf.steps,
-        });
-        toast('Workflow duplicated', 'success');
-        loadList(container);
-      })
-    );
-    grid.querySelectorAll('[data-del]').forEach(b =>
-      b.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const confirmed = await confirmDelete(b.dataset.delName || 'this workflow');
-        if (!confirmed) return;
-        await api.workflows.delete(b.dataset.del);
-        toast('Workflow deleted', 'success');
-        loadList(container);
-      })
-    );
-  } catch (err) {
-    grid.innerHTML = `<div class="empty-state"><p>${err.message}</p></div>`;
   }
+
+  const selectAll = container.querySelector('#wf-select-all');
+  if (selectAll) {
+    selectAll.addEventListener('change', () => {
+      _wfSelected.clear();
+      if (selectAll.checked) {
+        container.querySelectorAll('#wf-tbody tr[data-wf-id]')
+          .forEach(row => {
+            if (row.style.display !== 'none') {
+              _wfSelected.add(+row.dataset.wfId);
+            }
+          });
+      }
+      updateWfSelectionUI(container);
+    });
+  }
+
+  container.querySelector('#wf-bulk-delete')
+    ?.addEventListener('click', async () => {
+      if (!_wfSelected.size) return;
+      const confirmed = await confirmDelete(
+        `${_wfSelected.size} workflow(s)`,
+      );
+      if (!confirmed) return;
+      for (const id of _wfSelected) {
+        try { await api.workflows.delete(id); } catch (_) {}
+      }
+      _wfSelected.clear();
+      toast('Workflows deleted', 'success');
+      loadList(container);
+    });
+
+  container.querySelector('#new-wf-btn')
+    ?.addEventListener('click', () => openDesigner(container));
+}
+
+async function loadList(container) {
+  const tbody = container.querySelector('#wf-tbody');
+  try {
+    const data = await api.workflows.list(_wfPage, WF_PER_PAGE);
+    const workflows = data.items || data;
+    if (!workflows.length) {
+      tbody.innerHTML = `<tr><td colspan="9" class="list-empty">
+        <h3>No workflows yet</h3>
+        <p>Create a workflow to design sequential S3 test scenarios.</p>
+      </td></tr>`;
+      return;
+    }
+    tbody.innerHTML = workflows.map(wf => {
+      const stepCount = wf.steps?.length || 0;
+      const badgeCls = wf.status === 'running' ? 'running'
+        : wf.status === 'completed' ? 'completed'
+        : wf.status === 'failed' ? 'failed' : 'idle';
+      const lastResult = wf.last_result || {};
+      const stepResults = lastResult.steps || [];
+      const passedCount = stepResults.filter(
+        r => r.status === 'passed',
+      ).length;
+      const failedCount = stepResults.filter(
+        r => r.status === 'failed',
+      ).length;
+      const totalMs = stepResults.reduce(
+        (s, r) => s + (r.elapsed_ms || 0), 0,
+      );
+      const elapsed = totalMs > 0
+        ? `${(totalMs / 1000).toFixed(1)}s` : '—';
+
+      const checked = _wfSelected.has(wf.id) ? 'checked' : '';
+      const selectedCls = _wfSelected.has(wf.id) ? ' row-selected' : '';
+
+      return `<tr data-wf-id="${wf.id}" class="${selectedCls}">
+        <td class="col-check" onclick="event.stopPropagation()">
+          <input type="checkbox" data-check="${wf.id}" ${checked}>
+        </td>
+        <td>
+          <div class="cell-primary">${wf.name}</div>
+          <div class="cell-muted">${wf.description || ''}</div>
+        </td>
+        <td class="cell-secondary">${wf.cluster_name || '—'}</td>
+        <td class="text-right cell-mono">${stepCount}</td>
+        <td class="col-status">
+          <span class="badge badge-${badgeCls}"
+            style="font-size:10px;padding:2px 8px">${wf.status}</span>
+        </td>
+        <td class="text-right">
+          ${passedCount > 0
+            ? `<span style="color:var(--green)">${passedCount}</span>`
+            : '<span class="cell-muted">—</span>'}
+        </td>
+        <td class="text-right">
+          ${failedCount > 0
+            ? `<span style="color:var(--red)">${failedCount}</span>`
+            : '<span class="cell-muted">—</span>'}
+        </td>
+        <td class="text-right cell-mono">${elapsed}</td>
+        <td class="col-actions" onclick="event.stopPropagation()">
+          <div class="row-actions">
+            <button class="btn btn-xs btn-success" data-exec="${wf.id}"
+              ${stepCount > 0 ? '' : 'disabled'}>Run</button>
+            <button class="btn btn-xs btn-primary"
+              data-edit="${wf.id}">Edit</button>
+            <button class="btn btn-xs btn-ghost"
+              data-dup="${wf.id}">Dup</button>
+            <button class="btn btn-xs btn-danger"
+              data-del="${wf.id}"
+              data-del-name="${wf.name}">Del</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('');
+
+    wireWfTableEvents(container);
+    updateWfSelectionUI(container);
+
+    const pgWrap = container.querySelector('#wf-pagination');
+    if (pgWrap && data.pages) {
+      pgWrap.innerHTML = buildPagination(data, () => {});
+      wirePagination(pgWrap, (p) => {
+        _wfPage = p;
+        _wfSelected.clear();
+        loadList(container);
+      });
+    }
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="9" class="list-empty">
+      <p>${err.message}</p></td></tr>`;
+  }
+}
+
+function wireWfTableEvents(container) {
+  container.querySelectorAll('#wf-tbody [data-check]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      const id = +cb.dataset.check;
+      if (cb.checked) _wfSelected.add(id);
+      else _wfSelected.delete(id);
+      updateWfSelectionUI(container);
+    });
+  });
+
+  container.querySelectorAll('#wf-tbody tr[data-wf-id]').forEach(row => {
+    row.addEventListener('click', () => {
+      window.location.hash = `workflow/${row.dataset.wfId}`;
+    });
+  });
+
+  container.querySelectorAll('#wf-tbody [data-edit]').forEach(b =>
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const wf = await api.workflows.get(b.dataset.edit);
+      openDesigner(container, wf);
+    }),
+  );
+  container.querySelectorAll('#wf-tbody [data-exec]').forEach(b =>
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.location.hash = `workflow/${b.dataset.exec}`;
+    }),
+  );
+  container.querySelectorAll('#wf-tbody [data-dup]').forEach(b =>
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const wf = await api.workflows.get(b.dataset.dup);
+      await api.workflows.create({
+        name: wf.name + ' (copy)',
+        description: wf.description,
+        steps: wf.steps,
+        cluster_id: wf.cluster_id || null,
+      });
+      toast('Workflow duplicated', 'success');
+      loadList(container);
+    }),
+  );
+  container.querySelectorAll('#wf-tbody [data-del]').forEach(b =>
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const confirmed = await confirmDelete(
+        b.dataset.delName || 'this workflow',
+      );
+      if (!confirmed) return;
+      await api.workflows.delete(b.dataset.del);
+      toast('Workflow deleted', 'success');
+      loadList(container);
+    }),
+  );
 }
 
 function openDesigner(container, editWf = null) {
@@ -195,6 +340,8 @@ function openDesigner(container, editWf = null) {
     : [];
   _selectedIdx = -1;
 
+  const existingClusterId = editWf?.cluster_id || '';
+
   container.innerHTML = `
     <div class="wf-designer">
       <div class="wf-topbar">
@@ -203,6 +350,9 @@ function openDesigner(container, editWf = null) {
                value="${editWf?.name || ''}">
         <input class="wf-desc-input" id="wf-desc" placeholder="Description (optional)"
                value="${editWf?.description || ''}">
+        <select id="wf-cluster-sel" style="font-size:12px;padding:4px 8px;border-radius:var(--radius);border:1px solid var(--border);background:var(--surface);color:var(--text)">
+          <option value="">Loading clusters...</option>
+        </select>
         <div class="wf-topbar-actions">
           <button class="btn btn-primary btn-sm" id="wf-save">Save</button>
           <button class="btn btn-success btn-sm" id="wf-exec">Execute</button>
@@ -230,19 +380,9 @@ function openDesigner(container, editWf = null) {
           <div class="field"><label>Agent</label>
             <select name="agent_id" id="wf-agent-sel" required></select>
           </div>
-          <div class="field mt-8"><label>S3 Endpoint URL</label>
-            <input name="endpoint_url" placeholder="https://10.0.0.1:443">
-          </div>
-          <div class="field mt-8"><label>Access Key</label>
-            <input name="access_key">
-          </div>
-          <div class="field mt-8"><label>Secret Key</label>
-            <input type="password" name="secret_key">
-          </div>
-          <div class="field mt-8"><label>Use SSL</label>
-            <select name="use_ssl">
-              <option value="true" selected>Yes</option>
-              <option value="false">No</option>
+          <div class="field mt-8"><label>Cluster</label>
+            <select name="cluster_id" id="wf-exec-cluster-sel">
+              <option value="">Loading clusters...</option>
             </select>
           </div>
           <div class="modal-actions">
@@ -256,6 +396,21 @@ function openDesigner(container, editWf = null) {
   renderPalette();
   renderCanvas(container);
 
+  const wfClusterSel = container.querySelector('#wf-cluster-sel');
+  (async function loadWfClusterDropdown() {
+    try {
+      const clData = await api.clusters.list(1, 100);
+      const clusters = clData.items || clData;
+      wfClusterSel.innerHTML = '<option value="">-- No cluster --</option>' +
+        clusters.map(c => {
+          const ep = c.config?.endpoints?.[0] || '';
+          return `<option value="${c.id}" ${c.id === +existingClusterId ? 'selected' : ''}>${c.name}${ep ? ` (${ep})` : ''}</option>`;
+        }).join('');
+    } catch (_) {
+      wfClusterSel.innerHTML = '<option value="">Failed to load</option>';
+    }
+  })();
+
   container.querySelector('#wf-back').addEventListener('click', () => {
     stopPoll();
     renderList(container);
@@ -268,6 +423,7 @@ function openDesigner(container, editWf = null) {
       name,
       description: container.querySelector('#wf-desc').value.trim(),
       steps: _steps,
+      cluster_id: +wfClusterSel.value || null,
     };
     try {
       if (_editingWf) {
@@ -291,22 +447,25 @@ function openDesigner(container, editWf = null) {
     }
     const modal = container.querySelector('#wf-exec-modal');
     const sel = container.querySelector('#wf-agent-sel');
+    const execClusterSel = container.querySelector('#wf-exec-cluster-sel');
     try {
-      const agents = await api.agents.list();
+      const [agData, clData2] = await Promise.all([
+        api.agents.list(1, 100),
+        api.clusters.list(1, 100),
+      ]);
+      const agents = agData.items || agData;
+      const clusters = clData2.items || clData2;
       const online = agents.filter(a => a.status === 'online');
       sel.innerHTML = online.length
         ? online.map(a => `<option value="${a.id}">${a.host}:${a.port} (${a.label || 'agent'})</option>`).join('')
         : '<option disabled>No online agents</option>';
 
-      const profiles = await api.profiles.list();
-      if (profiles.length) {
-        const cfg = profiles[0].config;
-        const form = container.querySelector('#wf-exec-form');
-        if (cfg.endpoints?.length)
-          form.querySelector('[name="endpoint_url"]').value = cfg.endpoints[0];
-        form.querySelector('[name="access_key"]').value = cfg.access_key || '';
-        form.querySelector('[name="secret_key"]').value = cfg.secret_key || '';
-      }
+      const wfCid = +wfClusterSel.value || _editingWf?.cluster_id || '';
+      execClusterSel.innerHTML = '<option value="">-- Select cluster --</option>' +
+        clusters.map(c => {
+          const ep = c.config?.endpoints?.[0] || '';
+          return `<option value="${c.id}" ${c.id === +wfCid ? 'selected' : ''}>${c.name}${ep ? ` (${ep})` : ''}</option>`;
+        }).join('');
     } catch (err) { toast(err.message, 'error'); }
     modal.style.display = 'flex';
   });
@@ -324,10 +483,7 @@ function openDesigner(container, editWf = null) {
     try {
       await api.workflows.execute(_editingWf.id, {
         agent_id: +fd.get('agent_id'),
-        endpoint_url: fd.get('endpoint_url'),
-        access_key: fd.get('access_key'),
-        secret_key: fd.get('secret_key'),
-        use_ssl: fd.get('use_ssl') === 'true',
+        cluster_id: +fd.get('cluster_id') || null,
       });
       toast('Workflow started', 'success');
       container.querySelector('#wf-exec-modal').style.display = 'none';
@@ -682,6 +838,10 @@ async function renderWorkflowDetail(container, wfId) {
   const failedCount = stepResults.filter(r => r.status === 'failed').length;
   const pendingCount = stepResults.filter(r => r.status === 'pending' || !r.status).length;
 
+  const clusterLabel = wf.cluster_name
+    ? `<a href="#cluster/${wf.cluster_id}" style="color:var(--accent)">${wf.cluster_name}</a>`
+    : '<span class="text-muted">None</span>';
+
   container.innerHTML = `
     <div class="rd-page">
       <div class="rd-header">
@@ -701,6 +861,7 @@ async function renderWorkflowDetail(container, wfId) {
           <div>
             <h2 class="rd-title">${wf.name}</h2>
             <div class="rd-subtitle">${wf.description || 'No description'}
+              &nbsp;&middot;&nbsp; Cluster: ${clusterLabel}
               &nbsp;&middot;&nbsp; ${steps.length} steps
               &nbsp;&middot;&nbsp; Updated: ${wf.updated_at ? wf.updated_at.replace('T', ' ').slice(0, 19) : '—'}
             </div>
@@ -754,19 +915,9 @@ async function renderWorkflowDetail(container, wfId) {
           <div class="field"><label>Agent</label>
             <select name="agent_id" id="wfd-agent-sel" required></select>
           </div>
-          <div class="field mt-8"><label>S3 Endpoint URL</label>
-            <input name="endpoint_url" placeholder="https://10.0.0.1:443">
-          </div>
-          <div class="field mt-8"><label>Access Key</label>
-            <input name="access_key">
-          </div>
-          <div class="field mt-8"><label>Secret Key</label>
-            <input type="password" name="secret_key">
-          </div>
-          <div class="field mt-8"><label>Use SSL</label>
-            <select name="use_ssl">
-              <option value="true" selected>Yes</option>
-              <option value="false">No</option>
+          <div class="field mt-8"><label>Cluster</label>
+            <select name="cluster_id" id="wfd-exec-cluster-sel">
+              <option value="">Loading clusters...</option>
             </select>
           </div>
           <div class="modal-actions">
@@ -785,7 +936,7 @@ async function renderWorkflowDetail(container, wfId) {
     openDesigner(container, fresh);
   });
   container.querySelector('#wfd-dup').addEventListener('click', async () => {
-    await api.workflows.create({ name: wf.name + ' (copy)', description: wf.description, steps: wf.steps });
+    await api.workflows.create({ name: wf.name + ' (copy)', description: wf.description, steps: wf.steps, cluster_id: wf.cluster_id || null });
     toast('Workflow duplicated', 'success');
     window.location.hash = 'workflows';
   });
@@ -800,20 +951,25 @@ async function renderWorkflowDetail(container, wfId) {
   container.querySelector('#wfd-exec').addEventListener('click', async () => {
     const modal = container.querySelector('#wfd-exec-modal');
     const sel = container.querySelector('#wfd-agent-sel');
+    const execClusterSel = container.querySelector('#wfd-exec-cluster-sel');
     try {
-      const agents = await api.agents.list();
+      const [agData3, clData3] = await Promise.all([
+        api.agents.list(1, 100),
+        api.clusters.list(1, 100),
+      ]);
+      const agents = agData3.items || agData3;
+      const clusters = clData3.items || clData3;
       const online = agents.filter(a => a.status === 'online');
       sel.innerHTML = online.length
         ? online.map(a => `<option value="${a.id}">${a.host}:${a.port} (${a.label || 'agent'})</option>`).join('')
         : '<option disabled>No online agents</option>';
-      const profiles = await api.profiles.list();
-      if (profiles.length) {
-        const cfg = profiles[0].config;
-        const form = container.querySelector('#wfd-exec-form');
-        if (cfg.endpoints?.length) form.querySelector('[name="endpoint_url"]').value = cfg.endpoints[0];
-        form.querySelector('[name="access_key"]').value = cfg.access_key || '';
-        form.querySelector('[name="secret_key"]').value = cfg.secret_key || '';
-      }
+
+      const wfCid = wf.cluster_id || '';
+      execClusterSel.innerHTML = '<option value="">-- Select cluster --</option>' +
+        clusters.map(c => {
+          const ep = c.config?.endpoints?.[0] || '';
+          return `<option value="${c.id}" ${c.id === +wfCid ? 'selected' : ''}>${c.name}${ep ? ` (${ep})` : ''}</option>`;
+        }).join('');
     } catch (err) { toast(err.message, 'error'); }
     modal.style.display = 'flex';
   });
@@ -829,10 +985,7 @@ async function renderWorkflowDetail(container, wfId) {
     try {
       await api.workflows.execute(wfId, {
         agent_id: +fd.get('agent_id'),
-        endpoint_url: fd.get('endpoint_url'),
-        access_key: fd.get('access_key'),
-        secret_key: fd.get('secret_key'),
-        use_ssl: fd.get('use_ssl') === 'true',
+        cluster_id: +fd.get('cluster_id') || null,
       });
       toast('Workflow started', 'success');
       container.querySelector('#wfd-exec-modal').style.display = 'none';
@@ -851,10 +1004,7 @@ export function mountWorkflowDetail(root, wfId) {
 }
 
 export function setWorkflowActions(bar) {
-  bar.innerHTML = `<button class="btn btn-primary btn-sm" id="new-wf-btn">+ New Workflow</button>`;
-  bar.querySelector('#new-wf-btn').addEventListener('click', () => {
-    openDesigner(document.getElementById('app-root'));
-  });
+  bar.innerHTML = '';
 }
 
 export function unmountWorkflows() {

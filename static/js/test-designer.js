@@ -1,4 +1,7 @@
-import { api, toast, confirmDelete } from './api.js';
+import { api, toast, confirmDelete, buildPagination, wirePagination } from './api.js';
+
+let _profilesPage = 1;
+const PROFILES_PER_PAGE = 15;
 
 const OP_COLORS = {
   put_object: '#22a7f0', get_object: '#36b37e', head_object: '#8777d9',
@@ -19,113 +22,275 @@ function opMixBar(mix) {
   ).join('')}</div>`;
 }
 
-function renderProfiles(container) {
-  container.innerHTML = `
-    <input type="text" class="search-bar" id="profile-search"
-      placeholder="Search profiles by name or description...">
-    <div class="card-grid" id="profile-grid">
-      <div class="empty-state"><h3>Loading...</h3></div>
-    </div>`;
-  loadProfiles(container);
+let _profileSelected = new Set();
 
-  const searchInput = container.querySelector('#profile-search');
-  if (searchInput) {
-    searchInput.addEventListener('input', () => {
-      const term = searchInput.value.toLowerCase();
-      container.querySelectorAll('.profile-card').forEach(card => {
-        card.style.display = card.textContent.toLowerCase().includes(term) ? '' : 'none';
-      });
-    });
+function updateProfileSelectionUI(container) {
+  const info = container.querySelector('.list-select-info');
+  const bulk = container.querySelector('.list-bulk-actions');
+  const count = _profileSelected.size;
+  if (info) {
+    info.textContent = `${count} selected`;
+    info.classList.toggle('visible', count > 0);
+  }
+  if (bulk) bulk.classList.toggle('visible', count > 0);
+  container.querySelectorAll('.list-table tbody tr').forEach(row => {
+    const id = +row.dataset.profileId;
+    if (!id) return;
+    row.classList.toggle('row-selected', _profileSelected.has(id));
+    const cb = row.querySelector('.col-check input');
+    if (cb) cb.checked = _profileSelected.has(id);
+  });
+  const selectAll = container.querySelector('#profiles-select-all');
+  if (selectAll) {
+    const total = container.querySelectorAll(
+      '.list-table tbody tr[data-profile-id]',
+    ).length;
+    selectAll.checked = count > 0 && count === total;
+    selectAll.indeterminate = count > 0 && count < total;
   }
 }
 
+function opMixBarSmall(mix) {
+  const ops = Object.entries(mix).filter(([, v]) => v > 0);
+  return `<div class="op-mix-bar-sm">${ops.map(([k, v]) =>
+    `<div class="op-mix-segment" style="flex:${v};background:${OP_COLORS[k] || '#555'}" title="${OP_LABELS[k]}: ${v}"></div>`
+  ).join('')}</div>`;
+}
+
+function renderProfiles(container) {
+  _profileSelected.clear();
+  container.innerHTML = `
+    <div class="list-page">
+      <div class="list-toolbar">
+        <div class="list-toolbar-left">
+          <input type="text" class="list-search" id="profile-search"
+            placeholder="Search profiles by name or description...">
+          <span class="list-select-info"></span>
+          <div class="list-bulk-actions">
+            <div class="list-divider"></div>
+            <button class="btn btn-xs btn-danger" id="profiles-bulk-delete">Delete</button>
+          </div>
+        </div>
+        <div class="list-toolbar-right">
+          <button class="btn btn-xs btn-primary" id="new-profile-btn">+ New Profile</button>
+        </div>
+      </div>
+      <div class="list-table-wrap">
+        <table class="list-table" id="profiles-table">
+          <thead>
+            <tr>
+              <th class="col-check">
+                <input type="checkbox" id="profiles-select-all">
+              </th>
+              <th>Name</th>
+              <th>Cluster</th>
+              <th class="text-right">Duration</th>
+              <th class="text-right">Workers</th>
+              <th class="text-right">Buckets</th>
+              <th class="text-right">Agents</th>
+              <th>Op Mix</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="profiles-tbody">
+            <tr><td colspan="9" class="list-empty">
+              <h3>Loading...</h3></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="profiles-pagination"></div>
+    </div>`;
+
+  _profilesPage = 1;
+  loadProfiles(container);
+
+  const search = container.querySelector('#profile-search');
+  if (search) {
+    search.addEventListener('input', () => {
+      const term = search.value.toLowerCase();
+      container.querySelectorAll('#profiles-tbody tr').forEach(row => {
+        if (!row.dataset.profileId) return;
+        row.style.display =
+          row.textContent.toLowerCase().includes(term) ? '' : 'none';
+      });
+    });
+  }
+
+  const selectAll = container.querySelector('#profiles-select-all');
+  if (selectAll) {
+    selectAll.addEventListener('change', () => {
+      _profileSelected.clear();
+      if (selectAll.checked) {
+        container.querySelectorAll(
+          '#profiles-tbody tr[data-profile-id]',
+        ).forEach(row => {
+          if (row.style.display !== 'none') {
+            _profileSelected.add(+row.dataset.profileId);
+          }
+        });
+      }
+      updateProfileSelectionUI(container);
+    });
+  }
+
+  container.querySelector('#profiles-bulk-delete')
+    ?.addEventListener('click', async () => {
+      if (!_profileSelected.size) return;
+      const confirmed = await confirmDelete(
+        `${_profileSelected.size} profile(s)`,
+      );
+      if (!confirmed) return;
+      for (const id of _profileSelected) {
+        try { await api.profiles.delete(id); } catch (_) {}
+      }
+      _profileSelected.clear();
+      toast('Profiles deleted', 'success');
+      loadProfiles(container);
+    });
+
+  container.querySelector('#new-profile-btn')
+    ?.addEventListener('click', () => renderWizard(container));
+}
+
 async function loadProfiles(container) {
-  const grid = container.querySelector('#profile-grid');
+  const tbody = container.querySelector('#profiles-tbody');
   try {
-    const profiles = await api.profiles.list();
+    const data = await api.profiles.list(_profilesPage, PROFILES_PER_PAGE);
+    const profiles = data.items || data;
     if (!profiles.length) {
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">
+      tbody.innerHTML = `<tr><td colspan="9" class="list-empty">
         <h3>No test profiles yet</h3>
-        <p>Create your first profile to get started with S3 load testing.</p>
-      </div>`;
+        <p>Create your first profile to get started.</p>
+      </td></tr>`;
       return;
     }
-    grid.innerHTML = profiles.map(p => {
+    tbody.innerHTML = profiles.map(p => {
       const mix = p.config.operation_mix || {};
       const dur = p.config.duration_hours || 1;
       const agentCount = p.agent_ids?.length || 0;
       const hasAgents = agentCount > 0;
-      const agentBadge = hasAgents
-        ? `<span class="card-meta-item">${agentCount} agent${agentCount !== 1 ? 's' : ''}</span>`
-        : `<span class="card-meta-item" style="color:var(--orange)">No agents</span>`;
-      return `<div class="profile-card" data-id="${p.id}">
-        <div class="flex justify-between items-center">
-          <div class="card-name">${p.name}</div>
-          <span class="badge badge-idle">${dur}h</span>
-        </div>
-        <div class="card-desc">${p.description || 'No description'}</div>
-        ${opMixBar(mix)}
-        <div class="card-meta">
-          <span class="card-meta-item">${p.config.concurrency} workers</span>
-          <span class="card-meta-item">${p.config.num_buckets} buckets</span>
-          <span class="card-meta-item">${p.config.endpoints?.length || 0} endpoints</span>
-          ${agentBadge}
-        </div>
-        <div class="card-actions">
-          <button class="btn btn-sm btn-success" data-run="${p.id}"
-            ${hasAgents ? '' : 'disabled title="Assign agents in Edit first"'}>Run</button>
-          <button class="btn btn-sm btn-primary" data-edit="${p.id}">Edit</button>
-          <button class="btn btn-sm btn-ghost" data-dup="${p.id}">Duplicate</button>
-          <button class="btn btn-sm btn-danger" data-del="${p.id}" data-del-name="${p.name}">Delete</button>
-        </div>
-      </div>`;
+      const checked = _profileSelected.has(p.id) ? 'checked' : '';
+      const selectedCls = _profileSelected.has(p.id) ? ' row-selected' : '';
+
+      return `<tr data-profile-id="${p.id}" class="${selectedCls}">
+        <td class="col-check" onclick="event.stopPropagation()">
+          <input type="checkbox" data-check="${p.id}" ${checked}>
+        </td>
+        <td>
+          <div class="cell-primary">${p.name}</div>
+          <div class="cell-muted">${p.description || ''}</div>
+        </td>
+        <td class="cell-secondary">${p.cluster_name || '<span style="color:var(--orange)">None</span>'}</td>
+        <td class="text-right cell-mono">${dur}h</td>
+        <td class="text-right cell-mono">${p.config.concurrency || 10}</td>
+        <td class="text-right cell-mono">${p.config.num_buckets || 10}</td>
+        <td class="text-right">
+          ${hasAgents
+            ? `<span class="agent-count-badge">${agentCount}</span>`
+            : '<span style="color:var(--orange);font-size:12px">0</span>'}
+        </td>
+        <td>${opMixBarSmall(mix)}</td>
+        <td class="col-actions" onclick="event.stopPropagation()">
+          <div class="row-actions">
+            <button class="btn btn-xs btn-success" data-run="${p.id}"
+              ${hasAgents ? '' : 'disabled title="Assign agents first"'}>Run</button>
+            <button class="btn btn-xs btn-primary" data-edit="${p.id}">Edit</button>
+            <button class="btn btn-xs btn-ghost" data-dup="${p.id}">Dup</button>
+            <button class="btn btn-xs btn-danger" data-del="${p.id}"
+              data-del-name="${p.name}">Del</button>
+          </div>
+        </td>
+      </tr>`;
     }).join('');
 
-    grid.querySelectorAll('[data-run]').forEach(b => b.addEventListener('click', async (e) => {
+    wireProfileTableEvents(container);
+    updateProfileSelectionUI(container);
+
+    const pgWrap = container.querySelector('#profiles-pagination');
+    if (pgWrap && data.pages) {
+      pgWrap.innerHTML = buildPagination(data, () => {});
+      wirePagination(pgWrap, (p) => {
+        _profilesPage = p;
+        _profileSelected.clear();
+        loadProfiles(container);
+      });
+    }
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="9" class="list-empty">
+      <p>${err.message}</p></td></tr>`;
+  }
+}
+
+function wireProfileTableEvents(container) {
+  container.querySelectorAll('#profiles-tbody [data-check]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      const id = +cb.dataset.check;
+      if (cb.checked) _profileSelected.add(id);
+      else _profileSelected.delete(id);
+      updateProfileSelectionUI(container);
+    });
+  });
+
+  container.querySelectorAll('#profiles-tbody tr[data-profile-id]')
+    .forEach(row => {
+      row.addEventListener('click', () => {
+        window.location.hash = `profile/${row.dataset.profileId}`;
+      });
+    });
+
+  container.querySelectorAll('#profiles-tbody [data-run]').forEach(b =>
+    b.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const btn = b;
-      btn.disabled = true;
-      btn.textContent = 'Starting...';
+      b.disabled = true;
+      b.textContent = '...';
       try {
-        const result = await api.runs.create({ profile_id: +btn.dataset.run });
-        const status = result.status;
-        if (status === 'queued') {
-          toast(`Run #${result.id} queued — waiting for agents to become free`, 'info');
+        const result = await api.runs.create({
+          profile_id: +b.dataset.run,
+        });
+        if (result.status === 'queued') {
+          toast(`Run #${result.id} queued`, 'info');
         } else {
           toast(`Run #${result.id} launched`, 'success');
         }
       } catch (err) { toast(err.message, 'error'); }
-      finally { btn.disabled = false; btn.textContent = 'Run'; }
-    }));
-    grid.querySelectorAll('.profile-card[data-id]').forEach(card => {
-      card.style.cursor = 'pointer';
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('button')) return;
-        window.location.hash = `profile/${card.dataset.id}`;
-      });
-    });
-    grid.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', async (e) => {
+      finally { b.disabled = false; b.textContent = 'Run'; }
+    }),
+  );
+
+  container.querySelectorAll('#profiles-tbody [data-edit]').forEach(b =>
+    b.addEventListener('click', async (e) => {
       e.stopPropagation();
       const profile = await api.profiles.get(b.dataset.edit);
       renderWizard(container, profile);
-    }));
-    grid.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
-      const confirmed = await confirmDelete(b.dataset.delName || 'this profile');
+    }),
+  );
+
+  container.querySelectorAll('#profiles-tbody [data-del]').forEach(b =>
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const confirmed = await confirmDelete(
+        b.dataset.delName || 'this profile',
+      );
       if (!confirmed) return;
       await api.profiles.delete(b.dataset.del);
       toast('Profile deleted', 'success');
       loadProfiles(container);
-    }));
-    grid.querySelectorAll('[data-dup]').forEach(b => b.addEventListener('click', async () => {
+    }),
+  );
+
+  container.querySelectorAll('#profiles-tbody [data-dup]').forEach(b =>
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
       const p = await api.profiles.get(b.dataset.dup);
       await api.profiles.create({
         name: p.name + ' (copy)', description: p.description,
         config: p.config, agent_ids: p.agent_ids || [],
+        cluster_id: p.cluster_id || null,
       });
       toast('Profile duplicated', 'success');
       loadProfiles(container);
-    }));
-  } catch (err) { grid.innerHTML = `<div class="empty-state"><p>${err.message}</p></div>`; }
+    }),
+  );
 }
 
 const STEPS = ['Target', 'Workload', 'Advanced', 'Agents', 'Review'];
@@ -134,6 +299,7 @@ function renderWizard(container, editProfile = null) {
   const cfg = editProfile?.config || {};
   const mix = cfg.operation_mix || {put_object:40,get_object:30,head_object:5,copy_object:5,list_objects:10,delete_object:10,multipart_upload:0};
   const existingAgentIds = editProfile?.agent_ids || [];
+  const existingClusterId = editProfile?.cluster_id || '';
   let currentStep = 0;
 
   container.innerHTML = `
@@ -149,11 +315,16 @@ function renderWizard(container, editProfile = null) {
       <div class="step-body active" data-body="0">
         <div class="card"><div class="card-title">Target Cluster</div>
         <div class="form-grid">
-          <div class="field"><label>Endpoint URLs (comma-sep)</label><input name="endpoints" placeholder="https://10.0.0.1:443" value="${(cfg.endpoints||[]).join(', ')}"></div>
-          <div class="field"><label>Access Key</label><input name="access_key" value="${cfg.access_key||''}"></div>
-          <div class="field"><label>Secret Key</label><input type="password" name="secret_key" value="${cfg.secret_key||''}"></div>
-          <div class="field"><label>Use SSL</label><select name="use_ssl"><option value="true" ${cfg.use_ssl!==false?'selected':''}>Yes</option><option value="false" ${cfg.use_ssl===false?'selected':''}>No</option></select></div>
-          <div class="field"><label>PC/PE CVM IPs (comma-sep)</label><input name="cluster_ips" placeholder="10.0.1.1, 10.0.1.2" value="${(cfg.cluster_ips||[]).join(', ')}"></div>
+          <div class="field" style="grid-column:1/-1">
+            <label>Select Cluster *</label>
+            <div class="flex gap-8 items-center">
+              <select name="cluster_id" id="wiz-cluster-select" style="flex:1">
+                <option value="">Loading clusters...</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-ghost" id="wiz-new-cluster">+ New Cluster</button>
+            </div>
+          </div>
+          <div id="wiz-cluster-summary" style="grid-column:1/-1"></div>
         </div></div>
       </div>
       <div class="step-body" data-body="1">
@@ -244,6 +415,53 @@ function renderWizard(container, editProfile = null) {
   });
 
   container.querySelector('#back-to-list').addEventListener('click', () => renderProfiles(container));
+
+  const clusterSelect = container.querySelector('#wiz-cluster-select');
+  const clusterSummary = container.querySelector('#wiz-cluster-summary');
+  let _clusterCache = {};
+
+  (async function loadClusterDropdown() {
+    try {
+      const clData = await api.clusters.list(1, 100);
+      const clusters = clData.items || clData;
+      _clusterCache = {};
+      clusters.forEach(c => { _clusterCache[c.id] = c; });
+      clusterSelect.innerHTML = '<option value="">-- Select a cluster --</option>' +
+        clusters.map(c => {
+          const ep = c.config?.endpoints?.[0] || '';
+          return `<option value="${c.id}" ${c.id === +existingClusterId ? 'selected' : ''}>${c.name}${ep ? ` (${ep})` : ''}</option>`;
+        }).join('');
+      updateClusterSummary();
+    } catch (err) {
+      clusterSelect.innerHTML = `<option value="">Failed to load clusters</option>`;
+    }
+  })();
+
+  function updateClusterSummary() {
+    const cid = +clusterSelect.value;
+    const cluster = _clusterCache[cid];
+    if (!cluster) {
+      clusterSummary.innerHTML = '<p class="text-muted text-sm">Select a cluster to see its configuration.</p>';
+      return;
+    }
+    const c = cluster.config || {};
+    clusterSummary.innerHTML = `
+      <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px;margin-top:4px">
+        <div style="font-weight:600;font-size:13px;margin-bottom:8px">${cluster.name}</div>
+        <div class="form-grid" style="font-size:12px;gap:4px 12px">
+          <div><span class="text-muted">Endpoints:</span> <span class="font-mono">${(c.endpoints || []).join(', ') || 'none'}</span></div>
+          <div><span class="text-muted">SSL:</span> ${c.use_ssl !== false ? 'Yes' : 'No'}</div>
+          <div><span class="text-muted">Access Key:</span> ${c.access_key ? c.access_key.slice(0, 8) + '...' : 'not set'}</div>
+          <div><span class="text-muted">PC/PE IPs:</span> ${(c.cluster_ips || []).join(', ') || 'none'}</div>
+        </div>
+      </div>`;
+  }
+  clusterSelect.addEventListener('change', updateClusterSummary);
+
+  container.querySelector('#wiz-new-cluster').addEventListener('click', () => {
+    window.open('#clusters', '_blank');
+    toast('Create a cluster in the Clusters page, then return here and refresh', 'info');
+  });
 
   let _agentsLoaded = false;
 
@@ -375,17 +593,16 @@ function renderWizard(container, editProfile = null) {
 
   function buildPayload() {
     const fd = new FormData(form);
-    const csv = v => v ? v.split(',').map(s=>s.trim()).filter(Boolean) : [];
+    const cid = +fd.get('cluster_id') || null;
     return {
       name: fd.get('name'), description: fd.get('description')||'',
+      cluster_id: cid,
       config: {
-        endpoints: csv(fd.get('endpoints')), access_key: fd.get('access_key')||'', secret_key: fd.get('secret_key')||'',
-        use_ssl: fd.get('use_ssl')==='true', bucket_prefix: fd.get('bucket_prefix')||'nuload', object_prefix: fd.get('object_prefix')||'NuLoadObj_',
+        bucket_prefix: fd.get('bucket_prefix')||'nuload', object_prefix: fd.get('object_prefix')||'NuLoadObj_',
         concurrency: +fd.get('concurrency')||10, duration_hours: +fd.get('duration_hours')||1, num_buckets: +fd.get('num_buckets')||10,
         operation_mix: {put_object:+fd.get('put_object'),get_object:+fd.get('get_object'),head_object:+fd.get('head_object'),copy_object:+fd.get('copy_object'),list_objects:+fd.get('list_objects'),delete_object:+fd.get('delete_object'),multipart_upload:+fd.get('multipart_upload')},
         object_min_size_mb: +fd.get('object_min_size_mb')||0.1, object_max_size_mb: +fd.get('object_max_size_mb')||64,
         multipart_threshold_mb: +fd.get('multipart_threshold_mb')||50, multipart_chunk_mb: +fd.get('multipart_chunk_mb')||10,
-        cluster_ips: csv(fd.get('cluster_ips')),
         ramp_up_secs: +fd.get('ramp_up_secs')||0,
         think_time_ms: +fd.get('think_time_ms')||0,
         report_interval_secs: +fd.get('report_interval_secs')||10,
@@ -398,10 +615,16 @@ function renderWizard(container, editProfile = null) {
     const p = buildPayload();
     const c = p.config;
     const agentCount = p.agent_ids.length;
+    const cluster = _clusterCache[p.cluster_id];
+    const clusterLabel = cluster
+      ? `<a href="#cluster/${cluster.id}" style="color:var(--accent)">${cluster.name}</a>`
+      : '<span style="color:var(--orange)">None selected</span>';
+    const epLabel = cluster?.config?.endpoints?.join(', ') || 'from cluster';
     container.querySelector('#review-body').innerHTML = `
       <div class="form-grid">
         <div><strong>Name:</strong> ${p.name||'<em>unnamed</em>'}</div>
-        <div><strong>Endpoints:</strong> ${c.endpoints.join(', ')||'none'}</div>
+        <div><strong>Cluster:</strong> ${clusterLabel}</div>
+        <div><strong>Endpoints:</strong> ${epLabel}</div>
         <div><strong>Concurrency:</strong> ${c.concurrency}</div>
         <div><strong>Duration:</strong> ${c.duration_hours}h</div>
         <div><strong>Buckets:</strong> ${c.num_buckets}</div>
@@ -463,10 +686,18 @@ async function renderProfileDetail(container, profileId) {
   const mix = cfg.operation_mix || {};
   const agentIds = profile.agent_ids || [];
   const dur = cfg.duration_hours || 1;
-  const endpoints = cfg.endpoints || [];
+
+  let clusterInfo = null;
+  if (profile.cluster_id) {
+    try { clusterInfo = await api.clusters.get(profile.cluster_id); } catch (_) {}
+  }
+  const clusterCfg = clusterInfo?.config || {};
+  const endpoints = clusterCfg.endpoints || cfg.endpoints || [];
+  const clusterLabel = clusterInfo
+    ? `<a href="#cluster/${clusterInfo.id}" style="color:var(--accent)">${clusterInfo.name}</a>`
+    : '<span class="text-muted">None</span>';
 
   let runsHTML = '<div class="text-muted text-sm">Loading run history...</div>';
-  let agentListHTML = '';
 
   container.innerHTML = `
     <div class="rd-page">
@@ -493,6 +724,16 @@ async function renderProfileDetail(container, profileId) {
       </div>
 
       <div class="rd-section">
+        <h3 class="rd-section-title">Cluster</h3>
+        <div class="form-grid" style="gap:8px 24px">
+          <div><span class="text-muted">Cluster:</span> ${clusterLabel}</div>
+          <div><span class="text-muted">Endpoints:</span> <span class="font-mono">${endpoints.join(', ') || 'none'}</span></div>
+          <div><span class="text-muted">SSL:</span> ${(clusterCfg.use_ssl ?? cfg.use_ssl) !== false ? 'Yes' : 'No'}</div>
+          <div><span class="text-muted">PC/PE IPs:</span> ${(clusterCfg.cluster_ips || cfg.cluster_ips || []).join(', ') || '—'}</div>
+        </div>
+      </div>
+
+      <div class="rd-section">
         <h3 class="rd-section-title">Operation Mix</h3>
         ${opMixBar(mix)}
         <div class="rd-mix-legend" style="margin-top:8px">
@@ -509,7 +750,6 @@ async function renderProfileDetail(container, profileId) {
       <div class="rd-section">
         <h3 class="rd-section-title">Configuration</h3>
         <div class="form-grid" style="gap:8px 24px">
-          <div><span class="text-muted">Endpoints:</span> <span class="font-mono">${endpoints.join(', ') || 'none'}</span></div>
           <div><span class="text-muted">Concurrency:</span> <strong>${cfg.concurrency || 10}</strong> workers</div>
           <div><span class="text-muted">Duration:</span> <strong>${dur}</strong> hours</div>
           <div><span class="text-muted">Buckets:</span> <strong>${cfg.num_buckets || 10}</strong></div>
@@ -521,8 +761,6 @@ async function renderProfileDetail(container, profileId) {
           <div><span class="text-muted">Report Interval:</span> ${cfg.report_interval_secs || 10}s</div>
           <div><span class="text-muted">Multipart Threshold:</span> ${cfg.multipart_threshold_mb || 50} MB</div>
           <div><span class="text-muted">Multipart Chunk:</span> ${cfg.multipart_chunk_mb || 10} MB</div>
-          <div><span class="text-muted">SSL:</span> ${cfg.use_ssl !== false ? 'Yes' : 'No'}</div>
-          <div><span class="text-muted">Cluster IPs:</span> ${(cfg.cluster_ips || []).join(', ') || '—'}</div>
         </div>
       </div>
 
@@ -563,6 +801,7 @@ async function renderProfileDetail(container, profileId) {
     await api.profiles.create({
       name: profile.name + ' (copy)', description: profile.description,
       config: profile.config, agent_ids: profile.agent_ids || [],
+      cluster_id: profile.cluster_id || null,
     });
     toast('Profile duplicated', 'success');
     window.location.hash = 'designer';
@@ -606,8 +845,9 @@ async function renderProfileDetail(container, profileId) {
   }
 
   try {
-    const runs = await api.runs.list();
-    const profileRuns = runs.filter(r => r.profile_id === profileId)
+    const runsData = await api.runs.list(1, 100);
+    const allRuns = runsData.items || runsData;
+    const profileRuns = allRuns.filter(r => r.profile_id === profileId)
       .sort((a, b) => b.id - a.id).slice(0, 20);
     const runsEl = container.querySelector('#pd-runs');
     if (!profileRuns.length) {
@@ -619,9 +859,13 @@ async function renderProfileDetail(container, profileId) {
         </tr></thead>
         <tbody>${profileRuns.map(r => {
           const rep = r.last_report || {};
-          const ops = rep.operations || {};
           let totalOps = 0, totalFail = 0;
-          Object.values(ops).forEach(o => { totalOps += o.total || 0; totalFail += o.fail || 0; });
+          if (typeof rep.total_ops === 'number') {
+            totalOps = rep.total_ops;
+            totalFail = rep.total_fail || 0;
+          } else if (rep.operations) {
+            Object.values(rep.operations).forEach(o => { totalOps += o.total || 0; totalFail += o.fail || 0; });
+          }
           const elapsed = rep.elapsed_secs || 0;
           const bw = rep.bytes_written || 0;
           return `<tr style="cursor:pointer" data-run-id="${r.id}">
@@ -654,8 +898,5 @@ export function mountProfileDetail(root, profileId) {
 }
 
 export function setDesignerActions(bar) {
-  bar.innerHTML = `<button class="btn btn-primary btn-sm" id="new-profile-btn">+ New Profile</button>`;
-  bar.querySelector('#new-profile-btn').addEventListener('click', () => {
-    renderWizard(document.getElementById('app-root'));
-  });
+  bar.innerHTML = '';
 }

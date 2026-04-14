@@ -6,6 +6,7 @@ import { mountAgentDetail, unmountAgentDetail } from './agent-detail.js';
 import { mountCodeEditor, setEditorActions, unmountCodeEditor } from './code-editor.js';
 import { mountDashboard, setDashboardActions, unmountDashboard } from './dashboard.js';
 import { mountWorkflows, mountWorkflowDetail, setWorkflowActions, unmountWorkflows } from './workflow-designer.js';
+import { mountClusters, mountClusterDetail, setClustersActions, unmountClusters } from './clusters.js';
 
 const loginScreen = document.getElementById('login-screen');
 const appShell = document.getElementById('app-shell');
@@ -52,6 +53,7 @@ const PAGE_TITLES = {
   dashboard: 'Dashboard',
   designer: 'Test Designer',
   workflows: 'Workflow Designer',
+  clusters: 'Cluster Manager',
   agents: 'Agent Manager',
   runs: 'Run Manager',
   editor: 'Code Editor',
@@ -123,24 +125,26 @@ function initApp() {
   topbarActions = document.getElementById('topbar-actions');
   navItems = document.querySelectorAll('.nav-item');
 
-  const routes = {
-    dashboard: () => { setDashboardActions(topbarActions); mountDashboard(root); },
-    designer:  () => { setDesignerActions(topbarActions); mountDesigner(root); },
-    workflows: () => { setWorkflowActions(topbarActions); mountWorkflows(root); },
-    agents:    () => { setAgentActions(topbarActions); mountAgents(root); },
-    runs:      () => { setRunActions(topbarActions); mountRunManager(root); },
-    editor:    () => { setEditorActions(topbarActions); mountCodeEditor(root); },
-  };
+    const routes = {
+      dashboard: () => { setDashboardActions(topbarActions); mountDashboard(root); },
+      designer:  () => { setDesignerActions(topbarActions); mountDesigner(root); },
+      workflows: () => { setWorkflowActions(topbarActions); mountWorkflows(root); },
+      clusters:  () => { setClustersActions(topbarActions); mountClusters(root); },
+      agents:    () => { setAgentActions(topbarActions); mountAgents(root); },
+      runs:      () => { setRunActions(topbarActions); mountRunManager(root); },
+      editor:    () => { setEditorActions(topbarActions); mountCodeEditor(root); },
+    };
 
-  function teardown() {
-    if (currentRoute === 'dashboard') unmountDashboard();
-    if (currentRoute === 'agents') unmountAgents();
-    if (currentRoute === 'runs') unmountRunManager();
-    if (currentRoute === 'editor') unmountCodeEditor();
-    if (currentRoute === 'workflows') unmountWorkflows();
-    if (currentRoute?.startsWith('run/')) unmountRunDetail();
-    if (currentRoute?.startsWith('agent/')) unmountAgentDetail();
-  }
+    function teardown() {
+      if (currentRoute === 'dashboard') unmountDashboard();
+      if (currentRoute === 'agents') unmountAgents();
+      if (currentRoute === 'runs') unmountRunManager();
+      if (currentRoute === 'editor') unmountCodeEditor();
+      if (currentRoute === 'workflows') unmountWorkflows();
+      if (currentRoute === 'clusters') unmountClusters();
+      if (currentRoute?.startsWith('run/')) unmountRunDetail();
+      if (currentRoute?.startsWith('agent/')) unmountAgentDetail();
+    }
 
   function navigate(route) {
     teardown();
@@ -169,6 +173,17 @@ function initApp() {
         n.classList.toggle('active', n.dataset.route === 'workflows'),
       );
       mountWorkflowDetail(root, +wfMatch[1]);
+      return;
+    }
+
+    const clusterMatch = route.match(/^cluster\/(\d+)$/);
+    if (clusterMatch) {
+      pageTitle.textContent = 'Cluster Detail';
+      topbarActions.innerHTML = '';
+      navItems.forEach(n =>
+        n.classList.toggle('active', n.dataset.route === 'clusters'),
+      );
+      mountClusterDetail(root, +clusterMatch[1]);
       return;
     }
 
@@ -232,11 +247,12 @@ function initApp() {
 
 async function updateBadges() {
   try {
-    const [runs, agents] = await Promise.all([
-      fetch('/api/runs/').then(r => r.json()),
-      fetch('/api/agents/').then(r => r.json()),
+    const [runCounts, agentsData] = await Promise.all([
+      fetch('/api/runs/counts').then(r => r.json()),
+      fetch('/api/agents/?per_page=100').then(r => r.json()),
     ]);
-    const activeRuns = runs.filter(r => r.status === 'running').length;
+    const agents = agentsData.items || agentsData;
+    const activeRuns = runCounts.running || 0;
     const onlineAgents = agents.filter(a => a.status === 'online').length;
 
     const rb = document.getElementById('badge-runs');

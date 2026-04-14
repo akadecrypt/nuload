@@ -2,10 +2,13 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import List
 
-from fastapi import APIRouter, HTTPException
+import math
+
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from app.db import get_db
@@ -20,6 +23,9 @@ from app.services.agent_client import (
 )
 
 logger = logging.getLogger("nuload.agents")
+
+_fleet_cache: dict = {"ts": 0.0, "data": None}
+FLEET_CACHE_TTL = 4
 
 EDITOR_PASS_HASH = hashlib.sha256(
   os.environ.get("NULOAD_EDITOR_PASS", "EditCode@2026").encode()
@@ -46,14 +52,28 @@ def _row_to_agent(row) -> AgentOut:
   )
 
 
-@router.get("/", response_model=List[AgentOut])
-async def list_agents():
-  """Return all registered agents."""
+@router.get("/")
+async def list_agents(
+  page: int = Query(1, ge=1),
+  per_page: int = Query(20, ge=1, le=100),
+):
+  """Return registered agents with pagination."""
   with get_db() as conn:
+    total = conn.execute(
+      "SELECT COUNT(*) AS cnt FROM agents"
+    ).fetchone()["cnt"]
     rows = conn.execute(
-      "SELECT * FROM agents ORDER BY created_at DESC"
+      "SELECT * FROM agents ORDER BY created_at DESC "
+      "LIMIT ? OFFSET ?",
+      (per_page, (page - 1) * per_page),
     ).fetchall()
-  return [_row_to_agent(row) for row in rows]
+  return {
+    "items": [_row_to_agent(row) for row in rows],
+    "total": total,
+    "page": page,
+    "per_page": per_page,
+    "pages": math.ceil(total / per_page) if total else 1,
+  }
 
 
 @router.get("/fleet-status")
@@ -61,8 +81,16 @@ async def fleet_status():
   """Return all agents with live status and system info in one call.
 
   Polls every online agent concurrently so the frontend only needs
-  a single request instead of N+1.
+  a single request instead of N+1.  Results are cached for a few
+  seconds to avoid hammering agents on rapid page refreshes.
   """
+  now = time.monotonic()
+  if (
+    _fleet_cache["data"] is not None
+    and (now - _fleet_cache["ts"]) < FLEET_CACHE_TTL
+  ):
+    return _fleet_cache["data"]
+
   with get_db() as conn:
     rows = conn.execute(
       "SELECT * FROM agents ORDER BY created_at DESC"
@@ -91,6 +119,8 @@ async def fleet_status():
     entry["system_info"] = system_data
     result.append(entry)
 
+  _fleet_cache["ts"] = time.monotonic()
+  _fleet_cache["data"] = result
   return result
 
 
@@ -267,6 +297,30 @@ async def get_agent_system_info(agent_id: int):
   return info
 
 
+def _summarize_report(report_json: str):
+  """Return a compact summary dict from a raw report JSON string."""
+  if not report_json:
+    return None
+  try:
+    report = json.loads(report_json)
+  except (json.JSONDecodeError, TypeError):
+    return None
+  if not isinstance(report, dict):
+    return None
+  ops = report.get("operations", {})
+  return {
+    "state": report.get("state", ""),
+    "elapsed_secs": report.get("elapsed_secs", 0),
+    "total_ops": sum(v.get("total", 0) for v in ops.values()),
+    "total_pass": sum(v.get("pass", 0) for v in ops.values()),
+    "total_fail": sum(v.get("fail", 0) for v in ops.values()),
+    "total_errors": sum(report.get("errors", {}).values()),
+    "bytes_written": report.get("bytes_written", 0),
+    "bytes_read": report.get("bytes_read", 0),
+    "known_keys": report.get("known_keys", 0),
+  }
+
+
 @router.get("/{agent_id}/runs")
 async def get_agent_runs(agent_id: int):
   """Return all runs that have been executed on this agent."""
@@ -300,17 +354,16 @@ async def get_agent_runs(agent_id: int):
 
   runs = []
   for r in rows:
-    last_report = None
-    if r["last_report"]:
-      try:
-        last_report = json.loads(r["last_report"])
-      except (json.JSONDecodeError, TypeError):
-        pass
     duration_secs = 3600
     try:
       duration_secs = r["duration_secs"] or 3600
     except (IndexError, KeyError):
       pass
+    report_src = None
+    try:
+      report_src = r["final_report"] or r["last_report"]
+    except (IndexError, KeyError):
+      report_src = r["last_report"]
     runs.append({
       "id": r["id"],
       "profile_id": r["profile_id"],
@@ -320,7 +373,7 @@ async def get_agent_runs(agent_id: int):
       "started_at": r["started_at"],
       "stopped_at": r["stopped_at"],
       "error_message": r["error_message"],
-      "last_report": last_report,
+      "last_report": _summarize_report(report_src),
       "created_at": r["created_at"],
     })
   return runs

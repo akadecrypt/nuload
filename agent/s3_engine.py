@@ -197,18 +197,27 @@ class WorkloadEngine:
       logger.warning(f"Bucket create {bucket}: {code}: {err}")
       return False
 
-  def _ensure_buckets(self, client):
+  def _ensure_buckets(self, client, discover_only=False):
     """Create workload buckets if they don't exist.
 
     Handles Nutanix Objects quirks where head_bucket may return
     404 for owned buckets. Raises on auth/connection errors.
+
+    Args:
+      client: boto3 S3 client
+      discover_only: If True, only try head_bucket (no create).
+        Used during retries when waiting for other agents to
+        create buckets.
     """
     prefix = self.config.bucket_prefix
     failed_count = 0
+    already_known = {b for b in self._buckets}
     for idx in range(self.config.num_buckets):
       if self._stop_event.is_set():
         break
       bucket = f"{prefix}-{idx:04d}"
+      if bucket in already_known:
+        continue
       try:
         client.head_bucket(Bucket=bucket)
         self._buckets.append(bucket)
@@ -227,8 +236,13 @@ class WorkloadEngine:
           ).get("HTTPStatusCode", 0)
         logger.debug(
           f"head_bucket {bucket}: HTTP {http_status} "
-          f"({type(head_err).__name__}), trying create"
+          f"({type(head_err).__name__})"
+          f"{', skipping create (discover_only)' if discover_only else ', trying create'}"
         )
+
+      if discover_only:
+        failed_count += 1
+        continue
 
       if self._try_create_bucket(client, bucket):
         self._buckets.append(bucket)
@@ -820,13 +834,37 @@ class WorkloadEngine:
 
     If any step fails fatally, the engine transitions to 'failed'.
     """
+    max_bucket_retries = 10
+    bucket_retry_delay = 5
     try:
       client = self._create_s3_client()
       self._ensure_buckets(client)
 
+      attempt = 0
+      while not self._buckets and attempt < max_bucket_retries:
+        if self._stop_event.is_set():
+          break
+        attempt += 1
+        wait_secs = min(bucket_retry_delay * attempt, 30)
+        logger.warning(
+          f"No buckets available yet (attempt {attempt}/"
+          f"{max_bucket_retries}), retrying in {wait_secs}s "
+          f"-- another agent may still be creating them"
+        )
+        self._stop_event.wait(wait_secs)
+        if self._stop_event.is_set():
+          break
+        try:
+          client = self._create_s3_client()
+        except Exception:
+          pass
+        self._ensure_buckets(client, discover_only=True)
+
       if not self._buckets:
         raise RuntimeError(
-          "No buckets available -- endpoint may be unreachable"
+          "No buckets available after "
+          f"{max_bucket_retries} retries -- endpoint may "
+          f"be unreachable"
         )
 
       if self._stop_event.is_set():

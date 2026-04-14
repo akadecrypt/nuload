@@ -60,16 +60,30 @@ export function invalidateCache(pathPrefix) {
   }
 }
 
+function qs(params) {
+  const parts = Object.entries(params)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`);
+  return parts.length ? '?' + parts.join('&') : '';
+}
+
 export const api = {
+  clusters: {
+    list:   (p, pp)      => request('GET', `/api/clusters/${qs({page:p, per_page:pp})}`),
+    get:    (id)         => request('GET', `/api/clusters/${id}`),
+    create: (body)       => request('POST', '/api/clusters/', body),
+    update: (id, body)   => request('PUT', `/api/clusters/${id}`, body),
+    delete: (id)         => request('DELETE', `/api/clusters/${id}`),
+  },
   profiles: {
-    list:   ()           => request('GET', '/api/profiles/'),
+    list:   (p, pp)      => request('GET', `/api/profiles/${qs({page:p, per_page:pp})}`),
     get:    (id)         => request('GET', `/api/profiles/${id}`),
     create: (body)       => request('POST', '/api/profiles/', body),
     update: (id, body)   => request('PUT', `/api/profiles/${id}`, body),
     delete: (id)         => request('DELETE', `/api/profiles/${id}`),
   },
   agents: {
-    list:        ()         => request('GET', '/api/agents/'),
+    list:        (p, pp)   => request('GET', `/api/agents/${qs({page:p, per_page:pp})}`),
     get:         (id)       => request('GET', `/api/agents/${id}`),
     fleetStatus: ()         => request('GET', '/api/agents/fleet-status'),
     groups:      ()         => request('GET', '/api/agents/groups'),
@@ -85,14 +99,15 @@ export const api = {
     runs:        (id)       => request('GET', `/api/agents/${id}/runs`),
   },
   runs: {
-    list:    ()          => request('GET', '/api/runs/'),
+    list:    (p, pp)     => request('GET', `/api/runs/${qs({summary:true, page:p, per_page:pp})}`),
     get:     (id)        => request('GET', `/api/runs/${id}`),
     create:  (body)      => request('POST', '/api/runs/', body),
     stop:    (id)        => request('POST', `/api/runs/${id}/stop`),
     refresh: (id)        => request('POST', `/api/runs/${id}/refresh`),
+    counts:  ()          => request('GET', '/api/runs/counts'),
   },
   workflows: {
-    list:    ()          => request('GET', '/api/workflows/'),
+    list:    (p, pp)     => request('GET', `/api/workflows/${qs({page:p, per_page:pp})}`),
     get:     (id)        => request('GET', `/api/workflows/${id}`),
     create:  (body)      => request('POST', '/api/workflows/', body),
     update:  (id, body)  => request('PUT', `/api/workflows/${id}`, body),
@@ -110,6 +125,48 @@ export const api = {
       request('GET', `/api/prometheus/query_range?query=${encodeURIComponent(query)}&start=${start}&end=${end}&step=${step}`),
   },
 };
+
+export function buildPagination(data, onPage) {
+  const { page, pages, total, per_page } = data;
+  if (pages <= 1) return '';
+  const start = (page - 1) * per_page + 1;
+  const end = Math.min(page * per_page, total);
+
+  const btns = [];
+  btns.push(`<button class="pg-btn${page <= 1 ? ' disabled' : ''}"
+    data-pg="${page - 1}" ${page <= 1 ? 'disabled' : ''}>&lsaquo;</button>`);
+
+  const range = [];
+  range.push(1);
+  for (let i = Math.max(2, page - 1); i <= Math.min(pages - 1, page + 1); i++) {
+    range.push(i);
+  }
+  if (pages > 1) range.push(pages);
+  const unique = [...new Set(range)].sort((a, b) => a - b);
+
+  let prev = 0;
+  for (const p of unique) {
+    if (prev && p - prev > 1) btns.push('<span class="pg-dots">&hellip;</span>');
+    btns.push(`<button class="pg-btn${p === page ? ' pg-active' : ''}"
+      data-pg="${p}">${p}</button>`);
+    prev = p;
+  }
+
+  btns.push(`<button class="pg-btn${page >= pages ? ' disabled' : ''}"
+    data-pg="${page + 1}" ${page >= pages ? 'disabled' : ''}>&rsaquo;</button>`);
+
+  return `<div class="list-pagination">
+    <span class="pg-info">${start}–${end} of ${total}</span>
+    <div class="pg-buttons">${btns.join('')}</div>
+  </div>`;
+}
+
+export function wirePagination(container, onPage) {
+  container.querySelectorAll('.pg-btn[data-pg]').forEach(btn => {
+    if (btn.disabled) return;
+    btn.addEventListener('click', () => onPage(+btn.dataset.pg));
+  });
+}
 
 let toastContainer = null;
 export function toast(message, type = 'info') {

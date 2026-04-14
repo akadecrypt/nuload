@@ -87,33 +87,45 @@ function renderSkeleton(root) {
   </div>`;
 }
 
+function extractRunStats(runs) {
+  const active = runs.filter(r => r.status === 'running');
+  let totalOps = 0, totalErrors = 0, totalBytes = 0, totalElapsed = 0;
+  active.forEach(r => {
+    const rep = r.last_report;
+    if (!rep) return;
+    if (typeof rep.total_ops === 'number') {
+      totalOps += rep.total_ops;
+      totalErrors += rep.total_fail || 0;
+    } else if (rep.operations) {
+      Object.values(rep.operations).forEach(o => {
+        totalOps += o.total || 0;
+      });
+    }
+    if (rep.errors) {
+      Object.values(rep.errors).forEach(v => { totalErrors += v; });
+    }
+    totalBytes += rep.bytes_written || 0;
+    totalElapsed = Math.max(totalElapsed, rep.elapsed_secs || 0);
+  });
+  const opsPerSec = totalElapsed > 0 ? (totalOps / totalElapsed).toFixed(1) : '0';
+  return { active, totalOps, totalErrors, totalBytes, totalElapsed, opsPerSec };
+}
+
 async function loadStats(root) {
   try {
-    const [runs, agents, profiles] = await Promise.all([
-      api.runs.list(),
-      api.agents.list(),
-      api.profiles.list(),
+    const [runsData, agentsData, profilesData] = await Promise.all([
+      api.runs.list(1, 100),
+      api.agents.list(1, 100),
+      api.profiles.list(1, 100),
     ]);
+    const runs = runsData.items || runsData;
+    const agentList = agentsData.items || agentsData;
 
-    const active = runs.filter(r => r.status === 'running');
-    const completed = runs.filter(r => r.status === 'completed');
+    const { active, totalOps, totalErrors, totalBytes, opsPerSec } = extractRunStats(runs);
+
+    let agents = agentList;
     const online = agents.filter(a => a.status === 'online');
-
-    let totalOps = 0, totalErrors = 0, totalBytes = 0, totalElapsed = 0;
-    active.forEach(r => {
-      const rep = r.last_report;
-      if (rep?.operations) {
-        Object.values(rep.operations).forEach(o => {
-          totalOps += o.total || 0;
-        });
-      }
-      if (rep?.errors) {
-        Object.values(rep.errors).forEach(v => { totalErrors += v; });
-      }
-      totalBytes += rep?.bytes_written || 0;
-      totalElapsed = Math.max(totalElapsed, rep?.elapsed_secs || 0);
-    });
-    const opsPerSec = totalElapsed > 0 ? (totalOps / totalElapsed).toFixed(1) : '0';
+    let busy = [], free = online.length;
 
     const statsEl = document.getElementById('dash-stats');
     if (statsEl) {
@@ -168,14 +180,42 @@ async function loadStats(root) {
             <svg viewBox="0 0 20 20" width="20" height="20"><rect x="3" y="6" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="7" cy="10.5" r="1" fill="currentColor"/><circle cx="13" cy="10.5" r="1" fill="currentColor"/></svg>
           </div>
           <div class="dash-stat-body">
-            <div class="dash-stat-value">${online.length}<span class="dash-stat-unit">/ ${agents.length}</span></div>
-            <div class="dash-stat-label">Agents Online</div>
+            <div class="dash-stat-value" id="dash-agent-stat">${free} <span class="dash-stat-unit">free</span></div>
+            <div class="dash-stat-label" style="display:flex;gap:8px;flex-wrap:wrap">
+              <span>${busy.length} busy</span>
+              <span style="opacity:.4">|</span>
+              <span>${online.length} online</span>
+              <span style="opacity:.4">|</span>
+              <span>${agents.length} total</span>
+            </div>
           </div>
         </div>`;
     }
 
     renderAgentGrid(agents);
     renderRecentRuns(runs);
+
+    api.agents.fleetStatus().then(fleet => {
+      const freshOnline = fleet.filter(a => a.status === 'online');
+      const freshBusy = freshOnline.filter(a => {
+        const st = a.live_status?.state || '';
+        return st === 'running' || st === 'initializing';
+      });
+      const freshFree = freshOnline.length - freshBusy.length;
+      const agentStat = document.getElementById('dash-agent-stat');
+      if (agentStat) {
+        agentStat.innerHTML = `${freshFree} <span class="dash-stat-unit">free</span>`;
+        const label = agentStat.closest('.dash-stat')?.querySelector('.dash-stat-label');
+        if (label) {
+          label.innerHTML = `<span>${freshBusy.length} busy</span>`
+            + `<span style="opacity:.4">|</span>`
+            + `<span>${freshOnline.length} online</span>`
+            + `<span style="opacity:.4">|</span>`
+            + `<span>${fleet.length} total</span>`;
+        }
+      }
+      renderAgentGrid(fleet);
+    }).catch(() => {});
 
   } catch (err) {
     console.warn('Dashboard stats failed:', err);
@@ -190,24 +230,31 @@ function renderAgentGrid(agents) {
     return;
   }
   el.innerHTML = agents.map(a => {
-    const isOnline = a.status === 'online';
-    const wlState = a._state || a.live_state || '';
+    const liveStatus = a.live_status || {};
+    const liveState = liveStatus.state || '';
+    const reachable = !!a.live_status;
     let displayStatus, badgeCls;
-    if (!isOnline) {
+    if (!reachable && a.status !== 'online') {
       displayStatus = 'offline'; badgeCls = 'offline';
-    } else if (wlState === 'running' || wlState === 'initializing') {
-      displayStatus = 'busy'; badgeCls = 'running';
-    } else {
+    } else if (liveState === 'running' || liveState === 'initializing') {
+      displayStatus = 'busy'; badgeCls = 'busy';
+    } else if (reachable) {
       displayStatus = 'idle'; badgeCls = 'completed';
+    } else {
+      displayStatus = 'offline'; badgeCls = 'offline';
     }
     const groupTag = a.group_name
       ? `<span class="agent-group-badge" style="font-size:9px;padding:1px 6px">${a.group_name}</span>`
       : '';
-    return `<div class="dash-agent-card ${isOnline ? '' : 'offline'}" data-agent="${a.id}">
+    const runLink = (liveState === 'running' && liveStatus.run_id)
+      ? `<span class="text-xs text-muted" style="margin-left:auto">Run #${liveStatus.run_id}</span>`
+      : '';
+    return `<div class="dash-agent-card ${reachable || a.status === 'online' ? '' : 'offline'}" data-agent="${a.id}">
       <div class="dash-agent-top">
         <span class="badge badge-${badgeCls}">${displayStatus}</span>
         ${groupTag}
         <span class="dash-agent-label">${a.label || 'Unnamed'}</span>
+        ${runLink}
       </div>
       <div class="dash-agent-host font-mono">${a.host}:${a.port}</div>
       <div class="dash-agent-seen">${a.last_seen ? fmtTimeAgo(a.last_seen) : 'never'}</div>
@@ -236,9 +283,11 @@ function renderRecentRuns(runs) {
     </tr></thead>
     <tbody>${recent.map(r => {
       const rep = r.last_report;
-      const totalOps = rep?.operations
-        ? Object.values(rep.operations).reduce((s, o) => s + (o.total || 0), 0)
-        : 0;
+      const totalOps = typeof rep?.total_ops === 'number'
+        ? rep.total_ops
+        : (rep?.operations
+          ? Object.values(rep.operations).reduce((s, o) => s + (o.total || 0), 0)
+          : 0);
       const elapsed = rep?.elapsed_secs || 0;
       return `<tr class="dash-run-row" data-run="${r.id}" style="cursor:pointer">
         <td><strong>#${r.id}</strong></td>

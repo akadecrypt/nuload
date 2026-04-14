@@ -16,7 +16,7 @@ import httpx
 
 logger = logging.getLogger("nuload.agent_client")
 
-DEFAULT_TIMEOUT = 8
+DEFAULT_TIMEOUT = 4
 DEFAULT_SSH_USER = os.environ.get("NULOAD_SSH_USER", "nutanix")
 DEFAULT_SSH_PASSWORD = os.environ.get(
   "NULOAD_SSH_PASSWORD", "nutanix/4u",
@@ -34,7 +34,7 @@ def _get_http() -> httpx.AsyncClient:
   global _http
   if _http is None or _http.is_closed:
     _http = httpx.AsyncClient(
-      timeout=httpx.Timeout(DEFAULT_TIMEOUT, connect=5),
+      timeout=httpx.Timeout(DEFAULT_TIMEOUT, connect=2),
       limits=httpx.Limits(
         max_connections=100, max_keepalive_connections=20,
       ),

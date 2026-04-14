@@ -2,12 +2,15 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
-from typing import List
+from typing import Dict, List, Optional, Set
 
-from fastapi import APIRouter, HTTPException, Request
+import math
+
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.db import get_db
 from app.models import (
+  ClusterConfig,
   RunAgentInfo,
   RunCreate,
   RunOut,
@@ -113,7 +116,7 @@ def _aggregate_reports(agents_data: dict) -> dict:
   elif states <= {"idle"}:
     combined_state = "idle"
   elif states <= {"idle", "failed"}:
-    combined_state = "failed"
+    combined_state = "partial_failure" if "idle" in states else "failed"
   elif states <= {"failed"}:
     combined_state = "failed"
   elif "stopping" in states:
@@ -132,15 +135,97 @@ def _aggregate_reports(agents_data: dict) -> dict:
   }
 
 
-def _row_to_run(row) -> RunOut:
-  """Convert a DB row (with JOINed fields) to RunOut."""
+def _parse_agent_ids(row) -> List[int]:
+  """Extract agent_ids list from a DB row's comma-separated string."""
+  try:
+    ids_str = row["agent_ids"] or ""
+    return [int(x) for x in ids_str.split(",") if x.strip()]
+  except (IndexError, KeyError, ValueError):
+    return []
+
+
+def _bulk_resolve_agents(
+  all_agent_ids: Set[int],
+) -> Dict[int, RunAgentInfo]:
+  """Resolve agent details for a batch of IDs in a single query."""
+  if not all_agent_ids:
+    return {}
+  with get_db() as conn:
+    placeholders = ",".join("?" * len(all_agent_ids))
+    rows = conn.execute(
+      f"SELECT id, host, port, label, group_name "
+      f"FROM agents WHERE id IN ({placeholders})",
+      list(all_agent_ids),
+    ).fetchall()
+  result = {}
+  for ar in rows:
+    group = ""
+    try:
+      group = ar["group_name"] or ""
+    except (IndexError, KeyError):
+      pass
+    result[ar["id"]] = RunAgentInfo(
+      id=ar["id"], host=ar["host"], port=ar["port"],
+      label=ar["label"] or "", group_name=group,
+    )
+  return result
+
+
+def _extract_run_summary(report_json: str) -> Optional[dict]:
+  """Extract a lightweight summary from a run report JSON string.
+
+  Returns a small dict with aggregated totals instead of the full
+  report, keeping the list API response compact.
+  """
+  if not report_json:
+    return None
+  try:
+    report = json.loads(report_json)
+  except (json.JSONDecodeError, TypeError):
+    return None
+  if not isinstance(report, dict):
+    return None
+
+  ops = report.get("operations", {})
+  total_ops = sum(v.get("total", 0) for v in ops.values())
+  total_pass = sum(v.get("pass", 0) for v in ops.values())
+  total_fail = sum(v.get("fail", 0) for v in ops.values())
+
+  return {
+    "state": report.get("state", ""),
+    "elapsed_secs": report.get("elapsed_secs", 0),
+    "total_ops": total_ops,
+    "total_pass": total_pass,
+    "total_fail": total_fail,
+    "bytes_written": report.get("bytes_written", 0),
+    "bytes_read": report.get("bytes_read", 0),
+    "known_keys": report.get("known_keys", 0),
+    "agents": list((report.get("agents") or {}).keys()),
+  }
+
+
+def _row_to_run(
+  row,
+  agent_lookup: Optional[dict] = None,
+  summary_only: bool = False,
+) -> RunOut:
+  """Convert a DB row (with JOINed fields) to RunOut.
+
+  Args:
+    row: SQLite row with run + joined agent/profile columns.
+    agent_lookup: Pre-resolved agent details keyed by ID.
+    summary_only: If True, replace last_report with a compact summary.
+  """
   last_report = None
   report_source = None
   try:
     report_source = row["final_report"] or row["last_report"]
   except (IndexError, KeyError):
     report_source = row["last_report"]
-  if report_source:
+
+  if summary_only:
+    last_report = _extract_run_summary(report_source)
+  elif report_source:
     try:
       last_report = json.loads(report_source)
     except (json.JSONDecodeError, TypeError):
@@ -163,40 +248,30 @@ def _row_to_run(row) -> RunOut:
   except (IndexError, KeyError):
     pass
 
-  agent_ids = []
-  try:
-    ids_str = row["agent_ids"] or ""
-    agent_ids = [
-      int(x) for x in ids_str.split(",") if x.strip()
-    ]
-  except (IndexError, KeyError, ValueError):
-    pass
+  agent_ids = _parse_agent_ids(row)
 
   agent_reports = {}
-  if last_report and isinstance(last_report, dict):
+  if not summary_only and last_report and isinstance(
+    last_report, dict
+  ):
     agent_reports = last_report.get("agents", {})
     if agent_reports:
       agent_host = ", ".join(sorted(agent_reports.keys()))
+  elif summary_only and last_report:
+    agents_list = last_report.get("agents", [])
+    if agents_list:
+      agent_host = ", ".join(sorted(agents_list))
 
   agent_details = []
-  if agent_ids:
-    with get_db() as conn:
-      placeholders = ",".join("?" * len(agent_ids))
-      agent_rows = conn.execute(
-        f"SELECT id, host, port, label, group_name "
-        f"FROM agents WHERE id IN ({placeholders})",
-        agent_ids,
-      ).fetchall()
-    for ar in agent_rows:
-      group = ""
-      try:
-        group = ar["group_name"] or ""
-      except (IndexError, KeyError):
-        pass
-      agent_details.append(RunAgentInfo(
-        id=ar["id"], host=ar["host"], port=ar["port"],
-        label=ar["label"] or "", group_name=group,
-      ))
+  if agent_ids and agent_lookup is not None:
+    agent_details = [
+      agent_lookup[aid] for aid in agent_ids
+      if aid in agent_lookup
+    ]
+  elif agent_ids:
+    agent_details = list(
+      _bulk_resolve_agents(set(agent_ids)).values()
+    )
 
   return RunOut(
     id=row["id"],
@@ -227,14 +302,63 @@ _RUNS_QUERY = """
 """
 
 
-@router.get("/", response_model=List[RunOut])
-async def list_runs():
-  """Return all runs, most recent first."""
+@router.get("/")
+async def list_runs(
+  summary: bool = False,
+  page: int = Query(1, ge=1),
+  per_page: int = Query(20, ge=1, le=100),
+):
+  """Return runs with pagination, most recent first.
+
+  Args:
+    summary: When True, return compact report summaries.
+    page: Page number (1-indexed).
+    per_page: Items per page (max 100).
+  """
+  with get_db() as conn:
+    total = conn.execute(
+      "SELECT COUNT(*) AS cnt FROM runs"
+    ).fetchone()["cnt"]
+    rows = conn.execute(
+      f"{_RUNS_QUERY} ORDER BY r.created_at DESC "
+      "LIMIT ? OFFSET ?",
+      (per_page, (page - 1) * per_page),
+    ).fetchall()
+
+  all_ids: Set[int] = set()
+  for row in rows:
+    all_ids.update(_parse_agent_ids(row))
+  agent_lookup = _bulk_resolve_agents(all_ids)
+
+  items = [
+    _row_to_run(row, agent_lookup, summary_only=summary)
+    for row in rows
+  ]
+  return {
+    "items": items,
+    "total": total,
+    "page": page,
+    "per_page": per_page,
+    "pages": math.ceil(total / per_page) if total else 1,
+  }
+
+
+@router.get("/counts")
+async def run_counts():
+  """Return lightweight status counts for dashboard badges."""
   with get_db() as conn:
     rows = conn.execute(
-      f"{_RUNS_QUERY} ORDER BY r.created_at DESC"
+      "SELECT status, COUNT(*) as cnt FROM runs GROUP BY status"
     ).fetchall()
-  return [_row_to_run(row) for row in rows]
+  counts = {r["status"]: r["cnt"] for r in rows}
+  return {
+    "total": sum(counts.values()),
+    "running": counts.get("running", 0),
+    "completed": counts.get("completed", 0),
+    "stopped": counts.get("stopped", 0),
+    "failed": counts.get("failed", 0),
+    "queued": counts.get("queued", 0),
+  }
 
 
 @router.get("/{run_id}", response_model=RunOut)
@@ -249,36 +373,69 @@ async def get_run(run_id: int):
   return _row_to_run(row)
 
 
+def _load_cluster_config(conn, cluster_id: int):
+  """Load a ClusterConfig from the DB by cluster ID.
+
+  Returns:
+    ClusterConfig or None if not found.
+  """
+  if not cluster_id:
+    return None
+  row = conn.execute(
+    "SELECT config_json FROM clusters WHERE id = ?",
+    (cluster_id,),
+  ).fetchone()
+  if not row:
+    return None
+  return ClusterConfig(**json.loads(row["config_json"]))
+
+
 def _build_agent_config(
   config: TestProfileConfig,
   run_id: int,
   portal_url: str,
   agent_host: str = "",
+  cluster_cfg: ClusterConfig = None,
 ) -> dict:
   """Build the workload config dict sent to an agent.
+
+  S3 connection details come from the linked Cluster when available,
+  falling back to legacy fields in the profile config.
 
   Args:
     config: Test profile configuration.
     run_id: Portal run ID for report callbacks.
     portal_url: Base URL of the portal.
     agent_host: Host IP so the agent can self-identify in reports.
+    cluster_cfg: Cluster config providing S3 endpoints/credentials.
 
   Returns:
     Config dict to POST to the agent's /start endpoint.
   """
-  raw_endpoint = config.endpoints[0] if config.endpoints else ""
+  if cluster_cfg:
+    endpoints = cluster_cfg.endpoints
+    access_key = cluster_cfg.access_key
+    secret_key = cluster_cfg.secret_key
+    use_ssl = cluster_cfg.use_ssl
+  else:
+    endpoints = config.endpoints
+    access_key = config.access_key
+    secret_key = config.secret_key
+    use_ssl = config.use_ssl
+
+  raw_endpoint = endpoints[0] if endpoints else ""
   if raw_endpoint and "://" not in raw_endpoint:
-    scheme = "https" if config.use_ssl else "http"
+    scheme = "https" if use_ssl else "http"
     raw_endpoint = f"{scheme}://{raw_endpoint}"
   return {
     "run_id": run_id,
     "portal_url": portal_url,
     "agent_host": agent_host,
     "credentials": {
-      "access_key": config.access_key,
-      "secret_key": config.secret_key,
+      "access_key": access_key,
+      "secret_key": secret_key,
       "endpoint_url": raw_endpoint,
-      "use_ssl": config.use_ssl,
+      "use_ssl": use_ssl,
       "verify_ssl": False,
     },
     "bucket_prefix": config.bucket_prefix,
@@ -331,13 +488,14 @@ def _get_run_agent_ids(row) -> list:
 async def dispatch_run(
   run_id: int,
   profile_id: int,
-  resolved_ids: list[int],
+  resolved_ids: List[int],
   portal_url: str,
 ):
   """Dispatch a run to its agents. Reused by create_run and the queue poller."""
   with get_db() as conn:
     profile_row = conn.execute(
-      "SELECT config_json FROM test_profiles WHERE id = ?",
+      "SELECT config_json, cluster_id FROM test_profiles "
+      "WHERE id = ?",
       (profile_id,),
     ).fetchone()
   if not profile_row:
@@ -352,6 +510,16 @@ async def dispatch_run(
   config = TestProfileConfig(
     **json.loads(profile_row["config_json"])
   )
+
+  cluster_cfg = None
+  cluster_id = None
+  try:
+    cluster_id = profile_row["cluster_id"]
+  except (IndexError, KeyError):
+    pass
+  if cluster_id:
+    with get_db() as conn:
+      cluster_cfg = _load_cluster_config(conn, cluster_id)
 
   agent_rows = []
   for aid in resolved_ids:
@@ -376,6 +544,7 @@ async def dispatch_run(
     port = agent_row["port"]
     agent_config = _build_agent_config(
       config, run_id, portal_url, host,
+      cluster_cfg=cluster_cfg,
     )
     try:
       await start_agent_workload(host, port, agent_config)
@@ -605,10 +774,10 @@ async def stop_run(run_id: int):
       ).fetchone()
     return _row_to_run(result)
 
-  if row["status"] not in ("running", "starting"):
+  if row["status"] not in ("running", "starting", "failed"):
     raise HTTPException(
       status_code=400,
-      detail=f"Run is '{row['status']}', not running",
+      detail=f"Run is '{row['status']}', not stoppable",
     )
 
   agent_ids = _get_run_agent_ids(row)
@@ -697,16 +866,22 @@ async def receive_report(run_id: int, report: RunReport):
     report_json = json.dumps(combined)
 
     new_status = row["status"]
+    expected_count = len(_get_run_agent_ids(row))
+    reported_count = len(agents_data)
     agent_states = [
       a.get("state", "unknown") for a in agents_data.values()
     ]
+    running_agents = [s for s in agent_states if s in ("running", "initializing")]
+    failed_agents = [s for s in agent_states if s == "failed"]
+    idle_agents = [s for s in agent_states if s == "idle"]
     all_idle = all(s == "idle" for s in agent_states)
+    all_reported = reported_count >= expected_count
     all_done = all(s in ("idle", "failed") for s in agent_states)
     any_failed = any(s == "failed" for s in agent_states)
 
     if all_idle and row["status"] == "running":
       new_status = "completed"
-    elif all_done and any_failed and row["status"] in (
+    elif all_done and all_reported and any_failed and row["status"] in (
       "running", "starting",
     ):
       init_errors = [
@@ -715,11 +890,35 @@ async def receive_report(run_id: int, report: RunReport):
         if a.get("state") == "failed"
       ]
       error_msg = "; ".join(init_errors)
+      if idle_agents:
+        new_status = "completed"
+        error_msg = (
+          f"{len(failed_agents)} agent(s) failed, "
+          f"{len(idle_agents)} completed OK; " + error_msg
+        )
+      else:
+        new_status = "failed"
       conn.execute(
         "UPDATE runs SET error_message=? WHERE id=?",
         (error_msg, run_id),
       )
-      new_status = "failed"
+    elif any_failed and running_agents and row["status"] in (
+      "running", "starting",
+    ):
+      partial_errors = [
+        f"{h}: {a.get('init_error', 'unknown')}"
+        for h, a in agents_data.items()
+        if a.get("state") == "failed"
+      ]
+      partial_msg = (
+        f"{len(failed_agents)} agent(s) failed, "
+        f"{len(running_agents)} still running; "
+        + "; ".join(partial_errors)
+      )
+      conn.execute(
+        "UPDATE runs SET error_message=? WHERE id=?",
+        (partial_msg, run_id),
+      )
 
     if (new_status == "running"
         and combined.get("elapsed_secs", 0) > 0):
@@ -848,7 +1047,20 @@ async def refresh_run_status(run_id: int):
       a.get("state") == "idle"
       for a in agents_data.values()
     )
-    new_status = "completed" if all_idle else "running"
+    all_done = all(
+      a.get("state") in ("idle", "failed")
+      for a in agents_data.values()
+    )
+    any_running = any(
+      a.get("state") in ("running", "initializing")
+      for a in agents_data.values()
+    )
+    if all_idle:
+      new_status = "completed"
+    elif all_done and not any_running:
+      new_status = "completed"
+    else:
+      new_status = "running"
 
     if new_status == "running" and combined.get("elapsed_secs", 0) > 0:
       dur = row["duration_secs"] or 3600

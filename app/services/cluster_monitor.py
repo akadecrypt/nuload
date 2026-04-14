@@ -467,18 +467,40 @@ def monitor_run(run_id: int, config: dict):
 
 
 def monitor_all_active_runs():
-  """Run FATAL and crash checks for all cluster IPs of active runs."""
+  """Run FATAL and crash checks for all cluster IPs of active runs.
+
+  Resolves cluster IPs and SSH/PC credentials from the linked
+  Cluster entity. Falls back to legacy profile config fields for
+  profiles that haven't been migrated.
+  """
   with get_db() as conn:
     rows = conn.execute(
-      "SELECT r.id, p.config_json "
-      "FROM runs r JOIN test_profiles p ON r.profile_id = p.id "
+      "SELECT r.id, p.config_json, p.cluster_id, "
+      "       c.config_json AS cluster_config_json "
+      "FROM runs r "
+      "JOIN test_profiles p ON r.profile_id = p.id "
+      "LEFT JOIN clusters c ON p.cluster_id = c.id "
       "WHERE r.status = 'running'"
     ).fetchall()
 
   for row in rows:
     run_id = row["id"]
     try:
-      config = json.loads(row["config_json"])
+      cluster_json = row["cluster_config_json"]
+      if cluster_json:
+        cluster_cfg = json.loads(cluster_json)
+        config = {
+          "cluster_ips": cluster_cfg.get("cluster_ips", []),
+          "ssh_user": cluster_cfg.get("ssh_user", DEFAULT_SSH_USER),
+          "ssh_password": cluster_cfg.get("ssh_password", ""),
+          "pc_user": cluster_cfg.get("pc_user", "admin"),
+          "pc_password": cluster_cfg.get(
+            "pc_password",
+            cluster_cfg.get("ssh_password", ""),
+          ),
+        }
+      else:
+        config = json.loads(row["config_json"])
     except (json.JSONDecodeError, TypeError):
       continue
     try:

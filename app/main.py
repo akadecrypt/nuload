@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import STATIC_DIR
 from app.db import init_db
-from app.routers import tests, runs, metrics, agents, workflows
+from app.routers import clusters, tests, runs, metrics, agents, workflows
 from app.routers.auth import get_current_user, router as auth_router
 from app.routers.runs import queue_poller
 
@@ -65,7 +65,7 @@ async def lifespan(application: FastAPI):
 app = FastAPI(
   title="NuLoad Objects",
   description="S3 Longevity & Load Test Portal for Nutanix Objects",
-  version="0.3.0",
+  version="0.4.0",
   lifespan=lifespan,
 )
 
@@ -122,6 +122,9 @@ async def logging_and_auth_middleware(request: Request, call_next):
 
 
 app.include_router(auth_router, tags=["auth"])
+app.include_router(
+  clusters.router, prefix="/api/clusters", tags=["clusters"]
+)
 app.include_router(
   tests.router, prefix="/api/profiles", tags=["profiles"]
 )

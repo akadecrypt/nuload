@@ -6,11 +6,13 @@ from datetime import datetime, timezone
 from typing import List
 
 import httpx
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+import math
+
+from fastapi import APIRouter, HTTPException, Query
 
 from app.db import get_db
 from app.models import (
+  ClusterConfig,
   WorkflowCreate,
   WorkflowExecute,
   WorkflowOut,
@@ -22,7 +24,18 @@ router = APIRouter()
 logger = logging.getLogger("nuload.workflows")
 
 
-def _row_to_workflow(row) -> WorkflowOut:
+def _resolve_cluster_name(conn, cluster_id) -> str:
+  """Look up cluster name by ID."""
+  if not cluster_id:
+    return ""
+  row = conn.execute(
+    "SELECT name FROM clusters WHERE id = ?",
+    (cluster_id,),
+  ).fetchone()
+  return row["name"] if row else ""
+
+
+def _row_to_workflow(row, conn=None) -> WorkflowOut:
   """Convert a DB row to WorkflowOut."""
   steps = []
   try:
@@ -35,6 +48,17 @@ def _row_to_workflow(row) -> WorkflowOut:
       last_result = json.loads(row["last_result"])
     except (json.JSONDecodeError, TypeError):
       pass
+
+  cluster_id = None
+  try:
+    cluster_id = row["cluster_id"]
+  except (IndexError, KeyError):
+    pass
+
+  cluster_name = ""
+  if cluster_id and conn:
+    cluster_name = _resolve_cluster_name(conn, cluster_id)
+
   return WorkflowOut(
     id=row["id"],
     name=row["name"],
@@ -42,22 +66,38 @@ def _row_to_workflow(row) -> WorkflowOut:
     steps=steps,
     status=row["status"],
     last_result=last_result,
+    cluster_id=cluster_id,
+    cluster_name=cluster_name or None,
     created_at=row["created_at"],
     updated_at=row["updated_at"],
   )
 
 
-@router.get("/", response_model=List[WorkflowOut])
-async def list_workflows():
-  """Return all workflows."""
+@router.get("/")
+async def list_workflows(
+  page: int = Query(1, ge=1),
+  per_page: int = Query(20, ge=1, le=100),
+):
+  """Return workflows with pagination."""
   with get_db() as conn:
     conn.execute(
       "UPDATE workflows SET status='idle' WHERE status='draft'"
     )
+    total = conn.execute(
+      "SELECT COUNT(*) AS cnt FROM workflows"
+    ).fetchone()["cnt"]
     rows = conn.execute(
-      "SELECT * FROM workflows ORDER BY updated_at DESC"
+      "SELECT * FROM workflows ORDER BY updated_at DESC "
+      "LIMIT ? OFFSET ?",
+      (per_page, (page - 1) * per_page),
     ).fetchall()
-  return [_row_to_workflow(row) for row in rows]
+    return {
+      "items": [_row_to_workflow(row, conn) for row in rows],
+      "total": total,
+      "page": page,
+      "per_page": per_page,
+      "pages": math.ceil(total / per_page) if total else 1,
+    }
 
 
 @router.post("/", response_model=WorkflowOut, status_code=201)
@@ -70,15 +110,17 @@ async def create_workflow(body: WorkflowCreate):
   with get_db() as conn:
     cursor = conn.execute(
       "INSERT INTO workflows "
-      "(name, description, steps_json, status, created_at, updated_at)"
-      " VALUES (?, ?, ?, 'idle', ?, ?)",
-      (body.name, body.description, steps_json, now, now),
+      "(name, description, steps_json, status, "
+      " cluster_id, created_at, updated_at)"
+      " VALUES (?, ?, ?, 'idle', ?, ?, ?)",
+      (body.name, body.description, steps_json,
+       body.cluster_id, now, now),
     )
     row = conn.execute(
       "SELECT * FROM workflows WHERE id = ?",
       (cursor.lastrowid,),
     ).fetchone()
-  return _row_to_workflow(row)
+    return _row_to_workflow(row, conn)
 
 
 @router.get("/{wf_id}", response_model=WorkflowOut)
@@ -88,9 +130,11 @@ async def get_workflow(wf_id: int):
     row = conn.execute(
       "SELECT * FROM workflows WHERE id = ?", (wf_id,)
     ).fetchone()
-  if not row:
-    raise HTTPException(status_code=404, detail="Workflow not found")
-  return _row_to_workflow(row)
+    if not row:
+      raise HTTPException(
+        status_code=404, detail="Workflow not found",
+      )
+    return _row_to_workflow(row, conn)
 
 
 @router.put("/{wf_id}", response_model=WorkflowOut)
@@ -104,20 +148,25 @@ async def update_workflow(wf_id: int, body: WorkflowCreate):
     row = conn.execute(
       "SELECT status FROM workflows WHERE id = ?", (wf_id,)
     ).fetchone()
-    new_status = 'idle' if not row or row['status'] != 'running' else 'running'
+    new_status = (
+      'idle' if not row or row['status'] != 'running'
+      else 'running'
+    )
     updated = conn.execute(
       "UPDATE workflows SET name=?, description=?, "
-      "steps_json=?, status=?, updated_at=? WHERE id=?",
-      (body.name, body.description, steps_json, new_status, now, wf_id),
+      "steps_json=?, status=?, cluster_id=?, "
+      "updated_at=? WHERE id=?",
+      (body.name, body.description, steps_json,
+       new_status, body.cluster_id, now, wf_id),
     ).rowcount
     if not updated:
       raise HTTPException(
-        status_code=404, detail="Workflow not found"
+        status_code=404, detail="Workflow not found",
       )
     row = conn.execute(
       "SELECT * FROM workflows WHERE id = ?", (wf_id,)
     ).fetchone()
-  return _row_to_workflow(row)
+    return _row_to_workflow(row, conn)
 
 
 @router.delete("/{wf_id}", status_code=204)
@@ -128,30 +177,59 @@ async def delete_workflow(wf_id: int):
       "DELETE FROM workflows WHERE id = ?", (wf_id,)
     ).rowcount
   if not deleted:
-    raise HTTPException(status_code=404, detail="Workflow not found")
+    raise HTTPException(
+      status_code=404, detail="Workflow not found",
+    )
+
+
+def _load_cluster_config(conn, cluster_id: int):
+  """Load ClusterConfig from the DB."""
+  if not cluster_id:
+    return None
+  row = conn.execute(
+    "SELECT config_json FROM clusters WHERE id = ?",
+    (cluster_id,),
+  ).fetchone()
+  if not row:
+    return None
+  return ClusterConfig(**json.loads(row["config_json"]))
 
 
 @router.post("/{wf_id}/execute", response_model=WorkflowOut)
 async def execute_workflow(wf_id: int, body: WorkflowExecute):
-  """Send a workflow to an agent for execution."""
+  """Send a workflow to an agent for execution.
 
+  S3 credentials are resolved from the cluster (body.cluster_id or
+  workflow's own cluster_id). Falls back to legacy credential fields
+  in the request body for backward compatibility.
+  """
   with get_db() as conn:
     wf_row = conn.execute(
       "SELECT * FROM workflows WHERE id = ?", (wf_id,)
     ).fetchone()
-  if not wf_row:
-    raise HTTPException(
-      status_code=404, detail="Workflow not found"
-    )
+    if not wf_row:
+      raise HTTPException(
+        status_code=404, detail="Workflow not found",
+      )
 
-  with get_db() as conn:
     agent_row = conn.execute(
       "SELECT * FROM agents WHERE id = ?", (body.agent_id,)
     ).fetchone()
-  if not agent_row:
-    raise HTTPException(
-      status_code=404, detail="Agent not found"
-    )
+    if not agent_row:
+      raise HTTPException(
+        status_code=404, detail="Agent not found",
+      )
+
+    cluster_id = body.cluster_id
+    if not cluster_id:
+      try:
+        cluster_id = wf_row["cluster_id"]
+      except (IndexError, KeyError):
+        pass
+
+    cluster_cfg = None
+    if cluster_id:
+      cluster_cfg = _load_cluster_config(conn, cluster_id)
 
   host = agent_row["host"]
   port = agent_row["port"]
@@ -172,15 +250,28 @@ async def execute_workflow(wf_id: int, body: WorkflowExecute):
   except Exception:
     pass
 
+  if cluster_cfg:
+    endpoint_url = (
+      cluster_cfg.endpoints[0] if cluster_cfg.endpoints else ""
+    )
+    access_key = cluster_cfg.access_key
+    secret_key = cluster_cfg.secret_key
+    use_ssl = cluster_cfg.use_ssl
+  else:
+    endpoint_url = body.endpoint_url
+    access_key = body.access_key
+    secret_key = body.secret_key
+    use_ssl = body.use_ssl
+
   payload = {
     "workflow_id": wf_id,
     "portal_url": portal_url,
     "steps": steps,
     "credentials": {
-      "endpoint_url": body.endpoint_url,
-      "access_key": body.access_key,
-      "secret_key": body.secret_key,
-      "use_ssl": body.use_ssl,
+      "endpoint_url": endpoint_url,
+      "access_key": access_key,
+      "secret_key": secret_key,
+      "use_ssl": use_ssl,
     },
   }
 
@@ -223,7 +314,7 @@ async def execute_workflow(wf_id: int, body: WorkflowExecute):
     row = conn.execute(
       "SELECT * FROM workflows WHERE id = ?", (wf_id,)
     ).fetchone()
-  return _row_to_workflow(row)
+    return _row_to_workflow(row, conn)
 
 
 @router.post("/{wf_id}/report")
@@ -237,7 +328,7 @@ async def receive_step_report(
     ).fetchone()
     if not row:
       raise HTTPException(
-        status_code=404, detail="Workflow not found"
+        status_code=404, detail="Workflow not found",
       )
 
     existing = {}
@@ -265,7 +356,9 @@ async def receive_step_report(
     )
 
     if all_done:
-      existing["status"] = "failed" if any_failed else "completed"
+      existing["status"] = (
+        "failed" if any_failed else "completed"
+      )
       wf_status = "failed" if any_failed else "completed"
     else:
       existing["status"] = "running"

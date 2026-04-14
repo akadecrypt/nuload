@@ -133,31 +133,31 @@ function buildStatTiles(run) {
   const bytesRead = report.bytes_read || 0;
 
   return `<div class="stat-row rd-stat-row">
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="total-ops">
       <div class="stat-label">Total Operations</div>
       <div class="stat-value accent">${fmtNumber(totalOps)}</div>
     </div>
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="throughput">
       <div class="stat-label">Throughput</div>
       <div class="stat-value green">${opsPerSec} <span style="font-size:14px;color:var(--text-muted)">ops/s</span></div>
     </div>
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="pass-rate">
       <div class="stat-label">Pass Rate</div>
       <div class="stat-value" style="color:${parseFloat(passRate) >= 95 ? 'var(--green)' : 'var(--orange)'}">${passRate}%</div>
     </div>
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="errors">
       <div class="stat-label">Errors</div>
       <div class="stat-value ${totalErrors > 0 ? 'red' : 'green'}">${fmtNumber(totalErrors)}</div>
     </div>
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="data-written">
       <div class="stat-label">Data Written</div>
       <div class="stat-value accent">${fmtBytes(bytesWritten)}</div>
     </div>
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="data-read">
       <div class="stat-label">Data Read</div>
       <div class="stat-value accent">${fmtBytes(bytesRead)}</div>
     </div>
-    <div class="stat-tile">
+    <div class="stat-tile" data-stat="elapsed">
       <div class="stat-label">Elapsed</div>
       <div class="stat-value accent">${fmtDuration(elapsed)}</div>
     </div>
@@ -857,17 +857,27 @@ function incrementalUpdate(container, run) {
   const bytesWritten = report.bytes_written || 0;
   const bytesRead = report.bytes_read || 0;
 
-  const tiles = container.querySelectorAll('.stat-tile .stat-value');
-  if (tiles.length >= 6) {
-    tiles[0].textContent = fmtNumber(totalOps);
-    tiles[1].innerHTML = `${opsPerSec} <span style="font-size:14px;color:var(--text-muted)">ops/s</span>`;
-    tiles[2].textContent = `${passRate}%`;
-    tiles[2].style.color = parseFloat(passRate) >= 95 ? 'var(--green)' : 'var(--orange)';
-    tiles[3].textContent = fmtNumber(totalErrors);
-    tiles[3].className = `stat-value ${totalErrors > 0 ? 'red' : 'green'}`;
-    tiles[4].textContent = fmtBytes(bytesWritten);
-    tiles[5].textContent = fmtDuration(elapsed);
+  const tile = (key) => container.querySelector(`[data-stat="${key}"] .stat-value`);
+  const tOps = tile('total-ops');
+  if (tOps) tOps.textContent = fmtNumber(totalOps);
+  const tThroughput = tile('throughput');
+  if (tThroughput) tThroughput.innerHTML = `${opsPerSec} <span style="font-size:14px;color:var(--text-muted)">ops/s</span>`;
+  const tPassRate = tile('pass-rate');
+  if (tPassRate) {
+    tPassRate.textContent = `${passRate}%`;
+    tPassRate.style.color = parseFloat(passRate) >= 95 ? 'var(--green)' : 'var(--orange)';
   }
+  const tErrors = tile('errors');
+  if (tErrors) {
+    tErrors.textContent = fmtNumber(totalErrors);
+    tErrors.className = `stat-value ${totalErrors > 0 ? 'red' : 'green'}`;
+  }
+  const tWritten = tile('data-written');
+  if (tWritten) tWritten.textContent = fmtBytes(bytesWritten);
+  const tRead = tile('data-read');
+  if (tRead) tRead.textContent = fmtBytes(bytesRead);
+  const tElapsed = tile('elapsed');
+  if (tElapsed) tElapsed.textContent = fmtDuration(elapsed);
 
   const opsTableBody = container.querySelector('.rd-ops-table tbody');
   if (opsTableBody) {

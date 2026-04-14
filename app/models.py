@@ -5,6 +5,57 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 
+# ---------------------------------------------------------------------------
+# Cluster models
+# ---------------------------------------------------------------------------
+
+class ClusterConfig(BaseModel):
+  """Infrastructure config stored as JSON inside the clusters table."""
+  endpoints: list[str] = Field(
+    default_factory=list,
+    description="Object store S3 endpoint URLs",
+  )
+  access_key: str = ""
+  secret_key: str = ""
+  use_ssl: bool = True
+  cluster_ips: list[str] = Field(
+    default_factory=list,
+    description="PC/PE IPs for FATAL/crash monitoring",
+  )
+  pc_user: str = "admin"
+  pc_password: str = ""
+  ssh_user: str = "nutanix"
+  ssh_password: str = ""
+
+
+class ClusterCreate(BaseModel):
+  """Request body for creating a cluster."""
+  name: str
+  description: str = ""
+  config: ClusterConfig
+
+
+class ClusterUpdate(BaseModel):
+  """Request body for updating a cluster."""
+  name: Optional[str] = None
+  description: Optional[str] = None
+  config: Optional[ClusterConfig] = None
+
+
+class ClusterOut(BaseModel):
+  """Response model for a cluster."""
+  id: int
+  name: str
+  description: str
+  config: ClusterConfig
+  created_at: str
+  updated_at: str
+
+
+# ---------------------------------------------------------------------------
+# S3 operation mix
+# ---------------------------------------------------------------------------
+
 class S3OperationMix(BaseModel):
   """Weighted operation mix for S3 operations."""
   put_object: int = Field(default=40, ge=0, le=100)
@@ -16,11 +67,20 @@ class S3OperationMix(BaseModel):
   multipart_upload: int = Field(default=0, ge=0, le=100)
 
 
+# ---------------------------------------------------------------------------
+# Test profile models
+# ---------------------------------------------------------------------------
+
 class TestProfileConfig(BaseModel):
-  """Full configuration for a longevity test profile."""
+  """Workload configuration for a longevity test profile.
+
+  Legacy fields (endpoints, access_key, secret_key, use_ssl,
+  cluster_ips) are kept for deserialization of old data but are
+  ignored at runtime -- the linked Cluster provides these values.
+  """
   endpoints: list[str] = Field(
     default_factory=list,
-    description="Object store endpoint URLs",
+    description="(legacy) Object store endpoint URLs",
   )
   access_key: str = ""
   secret_key: str = ""
@@ -51,7 +111,7 @@ class TestProfileConfig(BaseModel):
   )
   cluster_ips: list[str] = Field(
     default_factory=list,
-    description="PC/PE CVM IPs for FATAL/crash monitoring",
+    description="(legacy) PC/PE CVM IPs for FATAL/crash monitoring",
   )
 
 
@@ -61,6 +121,7 @@ class TestProfileCreate(BaseModel):
   description: str = ""
   config: TestProfileConfig
   agent_ids: list[int] = Field(default_factory=list)
+  cluster_id: Optional[int] = None
 
 
 class TestProfileUpdate(BaseModel):
@@ -69,6 +130,7 @@ class TestProfileUpdate(BaseModel):
   description: Optional[str] = None
   config: Optional[TestProfileConfig] = None
   agent_ids: Optional[list[int]] = None
+  cluster_id: Optional[int] = None
 
 
 class TestProfileOut(BaseModel):
@@ -78,6 +140,8 @@ class TestProfileOut(BaseModel):
   description: str
   config: TestProfileConfig
   agent_ids: list[int] = Field(default_factory=list)
+  cluster_id: Optional[int] = None
+  cluster_name: Optional[str] = None
   created_at: str
   updated_at: str
 
@@ -184,6 +248,7 @@ class WorkflowCreate(BaseModel):
   name: str
   description: str = ""
   steps: list[WorkflowStep] = Field(default_factory=list)
+  cluster_id: Optional[int] = None
 
 
 class WorkflowOut(BaseModel):
@@ -194,6 +259,8 @@ class WorkflowOut(BaseModel):
   steps: list[dict] = Field(default_factory=list)
   status: str
   last_result: Optional[dict] = None
+  cluster_id: Optional[int] = None
+  cluster_name: Optional[str] = None
   created_at: str
   updated_at: str
 
@@ -201,6 +268,7 @@ class WorkflowOut(BaseModel):
 class WorkflowExecute(BaseModel):
   """Request body for executing a workflow on an agent."""
   agent_id: int
+  cluster_id: Optional[int] = None
   endpoint_url: str = ""
   access_key: str = ""
   secret_key: str = ""
