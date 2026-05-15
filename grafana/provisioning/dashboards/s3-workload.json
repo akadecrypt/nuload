@@ -27,16 +27,15 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_s3_ops_rate{run_id=~\"$run_id\"}",
-          "legendFormat": "{{operation}}"
-        }
+        { "expr": "nuload_s3_ops_rate{run_id=~\"$run_id\"}", "legendFormat": "{{operation}}" },
+        { "expr": "max(nuload_s3_ops_rate{run_id=~\"$run_id\"}) * 1.5", "legendFormat": "__ceiling" }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
           "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15, "pointSize": 3, "spanNulls": true }
-        }
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
       }
     },
     {
@@ -46,10 +45,8 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "sum by (status) (rate(nuload_s3_ops_total{run_id=~\"$run_id\", status=~\"pass|fail\"}[2m]))",
-          "legendFormat": "{{status}}"
-        }
+        { "expr": "sum by (status) (rate(nuload_s3_ops_total{run_id=~\"$run_id\", status=~\"pass|fail\"}[2m]))", "legendFormat": "{{status}}" },
+        { "expr": "max(sum by (status) (rate(nuload_s3_ops_total{run_id=~\"$run_id\", status=~\"pass|fail\"}[2m]))) * 1.5", "legendFormat": "__ceiling" }
       ],
       "fieldConfig": {
         "defaults": {
@@ -57,14 +54,9 @@
           "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 40, "spanNulls": true }
         },
         "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "pass" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "#34d399", "mode": "fixed" } }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "fail" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "#f87171", "mode": "fixed" } }]
-          }
+          { "matcher": { "id": "byName", "options": "pass" }, "properties": [{ "id": "color", "value": { "fixedColor": "#34d399", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "fail" }, "properties": [{ "id": "color", "value": { "fixedColor": "#f87171", "mode": "fixed" } }] },
+          { "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }
         ]
       }
     },
@@ -75,11 +67,7 @@
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_s3_ops_total{run_id=~\"$run_id\", status=\"total\"}",
-          "legendFormat": "{{operation}}",
-          "instant": true
-        }
+        { "expr": "nuload_s3_ops_total{run_id=~\"$run_id\", status=\"total\"}", "legendFormat": "{{operation}}", "instant": true }
       ],
       "options": {
         "pieType": "donut",
@@ -93,11 +81,7 @@
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_s3_error_count_total{run_id=~\"$run_id\"} > 0",
-          "format": "table",
-          "instant": true
-        }
+        { "expr": "nuload_s3_error_count_total{run_id=~\"$run_id\"} > 0", "format": "table", "instant": true }
       ],
       "transformations": [
         { "id": "organize", "options": { "excludeByName": { "Time": true, "__name__": true } } }
@@ -110,32 +94,17 @@
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_s3_fail_ratio{run_id=~\"$run_id\"} * 100",
-          "legendFormat": "{{operation}}",
-          "instant": true
-        }
+        { "expr": "nuload_s3_fail_ratio{run_id=~\"$run_id\"} * 100", "legendFormat": "{{operation}}", "instant": true }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percent",
-          "min": 0,
-          "max": 100,
-          "thresholds": {
-            "steps": [
-              { "color": "#34d399", "value": null },
-              { "color": "#fbbf24", "value": 5 },
-              { "color": "#f87171", "value": 20 }
-            ]
-          }
+          "unit": "percent", "min": 0, "max": 100,
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 5 }, { "color": "#f87171", "value": 20 }] }
         }
       },
       "options": {
-        "orientation": "horizontal",
-        "displayMode": "gradient",
-        "showUnfilled": true,
-        "minVizWidth": 8,
-        "minVizHeight": 10
+        "orientation": "horizontal", "displayMode": "gradient", "showUnfilled": true,
+        "minVizWidth": 8, "minVizHeight": 10
       }
     },
     {
@@ -145,16 +114,15 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_s3_latency_ms{run_id=~\"$run_id\", percentile=\"p95\"}",
-          "legendFormat": "{{operation}}"
-        }
+        { "expr": "nuload_s3_latency_ms{run_id=~\"$run_id\", percentile=\"p95\"}", "legendFormat": "{{operation}}" },
+        { "expr": "max(nuload_s3_latency_ms{run_id=~\"$run_id\", percentile=\"p95\"}) * 1.5", "legendFormat": "__ceiling" }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "ms",
           "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "spanNulls": true }
-        }
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
       }
     },
     {
@@ -164,16 +132,15 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_s3_latency_ms{run_id=~\"$run_id\", percentile=\"p99\"}",
-          "legendFormat": "{{operation}}"
-        }
+        { "expr": "nuload_s3_latency_ms{run_id=~\"$run_id\", percentile=\"p99\"}", "legendFormat": "{{operation}}" },
+        { "expr": "max(nuload_s3_latency_ms{run_id=~\"$run_id\", percentile=\"p99\"}) * 1.5", "legendFormat": "__ceiling" }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "ms",
           "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "spanNulls": true }
-        }
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
       }
     },
     {
@@ -183,10 +150,8 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_cluster_fatals_total{run_id=~\"$run_id\"}",
-          "legendFormat": "{{node}} / {{service}}"
-        }
+        { "expr": "nuload_cluster_fatals_total{run_id=~\"$run_id\"}", "legendFormat": "{{node}} / {{service}}" },
+        { "expr": "max(nuload_cluster_fatals_total{run_id=~\"$run_id\"}) * 1.5", "legendFormat": "__ceiling" }
       ],
       "fieldConfig": {
         "defaults": {
@@ -194,7 +159,8 @@
           "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15, "spanNulls": true },
           "color": { "fixedColor": "#f87171", "mode": "fixed" },
           "noValue": "0"
-        }
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
       },
       "options": { "tooltip": { "mode": "multi" } }
     },
@@ -205,10 +171,8 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_cluster_crashes_total{run_id=~\"$run_id\"}",
-          "legendFormat": "{{node}} / {{process}}"
-        }
+        { "expr": "nuload_cluster_crashes_total{run_id=~\"$run_id\"}", "legendFormat": "{{node}} / {{process}}" },
+        { "expr": "max(nuload_cluster_crashes_total{run_id=~\"$run_id\"}) * 1.5", "legendFormat": "__ceiling" }
       ],
       "fieldConfig": {
         "defaults": {
@@ -216,7 +180,8 @@
           "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15, "spanNulls": true },
           "color": { "fixedColor": "#fbbf24", "mode": "fixed" },
           "noValue": "0"
-        }
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
       },
       "options": { "tooltip": { "mode": "multi" } }
     },
@@ -227,32 +192,16 @@
       "gridPos": { "h": 4, "w": 24, "x": 0, "y": 32 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "sum(nuload_cluster_fatals_total{run_id=~\"$run_id\"}) or vector(0)",
-          "legendFormat": "Total FATALs"
-        },
-        {
-          "expr": "sum(nuload_cluster_crashes_total{run_id=~\"$run_id\"}) or vector(0)",
-          "legendFormat": "Total Crashes"
-        }
+        { "expr": "sum(nuload_cluster_fatals_total{run_id=~\"$run_id\"}) or vector(0)", "legendFormat": "Total FATALs" },
+        { "expr": "sum(nuload_cluster_crashes_total{run_id=~\"$run_id\"}) or vector(0)", "legendFormat": "Total Crashes" }
       ],
       "fieldConfig": {
         "defaults": {
-          "thresholds": {
-            "steps": [
-              { "color": "#34d399", "value": null },
-              { "color": "#fbbf24", "value": 1 },
-              { "color": "#f87171", "value": 5 }
-            ]
-          },
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 1 }, { "color": "#f87171", "value": 5 }] },
           "noValue": "0"
         }
       },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto"
-      }
+      "options": { "colorMode": "value", "graphMode": "area", "textMode": "auto" }
     },
     {
       "id": 13,
@@ -261,26 +210,15 @@
       "gridPos": { "h": 4, "w": 24, "x": 0, "y": 36 },
       "datasource": { "type": "prometheus" },
       "targets": [
-        {
-          "expr": "nuload_run_elapsed_secs{run_id=~\"$run_id\"}",
-          "legendFormat": "Run #{{run_id}}"
-        }
+        { "expr": "nuload_run_elapsed_secs{run_id=~\"$run_id\"}", "legendFormat": "Run #{{run_id}}" }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "s",
-          "thresholds": {
-            "steps": [
-              { "color": "#22a7f0", "value": null }
-            ]
-          }
+          "thresholds": { "steps": [{ "color": "#22a7f0", "value": null }] }
         }
       },
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "value_and_name"
-      }
+      "options": { "colorMode": "value", "graphMode": "none", "textMode": "value_and_name" }
     }
   ],
   "time": { "from": "now-1h", "to": "now" }

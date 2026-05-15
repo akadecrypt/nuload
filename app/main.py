@@ -10,17 +10,15 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import STATIC_DIR
 from app.db import init_db
-from app.routers import clusters, tests, runs, metrics, agents, workflows
+from app.logging_setup import setup_portal_logging
+from app.routers import (
+  clusters, dashboard, tests, runs, metrics, agents, workflows,
+)
 from app.routers.auth import get_current_user, router as auth_router
 from app.routers.runs import queue_poller
+from app.services.agent_watchdog import watchdog_loop
 
-logging.basicConfig(
-  level=logging.INFO,
-  format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-  datefmt="%Y-%m-%d %H:%M:%S",
-)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
+setup_portal_logging()
 logger = logging.getLogger("nuload.portal")
 
 _PUBLIC_PATHS = frozenset({
@@ -58,8 +56,10 @@ async def lifespan(application: FastAPI):
   init_db()
   portal_url = _detect_portal_url()
   poller_task = asyncio.create_task(queue_poller(portal_url))
+  watchdog_task = asyncio.create_task(watchdog_loop())
   yield
   poller_task.cancel()
+  watchdog_task.cancel()
 
 
 app = FastAPI(
@@ -136,6 +136,9 @@ app.include_router(
 )
 app.include_router(
   workflows.router, prefix="/api/workflows", tags=["workflows"]
+)
+app.include_router(
+  dashboard.router, prefix="/api/dashboard", tags=["dashboard"]
 )
 app.include_router(metrics.router, tags=["metrics"])
 

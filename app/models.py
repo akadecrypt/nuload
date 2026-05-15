@@ -222,6 +222,7 @@ class RunOut(BaseModel):
   profile_id: int
   agent_id: int
   agent_ids: list[int] = Field(default_factory=list)
+  cluster_id: Optional[int] = None
   status: str
   agent_host: str = ""
   profile_name: str = ""
@@ -229,6 +230,8 @@ class RunOut(BaseModel):
   started_at: Optional[str] = None
   stopped_at: Optional[str] = None
   error_message: Optional[str] = None
+  paused_at: Optional[str] = None
+  elapsed_at_pause: float = 0.0
   last_report: Optional[dict] = None
   agent_reports: dict = Field(default_factory=dict)
   agent_details: list[RunAgentInfo] = Field(default_factory=list)

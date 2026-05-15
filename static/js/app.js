@@ -22,7 +22,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute('content', theme === 'dark' ? '#09090b' : '#ffffff');
+    meta.setAttribute('content', theme === 'dark' ? '#09090b' : '#eef0f4');
   }
   const darkIcon = document.querySelector('.theme-icon-dark');
   const lightIcon = document.querySelector('.theme-icon-light');
@@ -247,23 +247,77 @@ function initApp() {
 
 async function updateBadges() {
   try {
-    const [runCounts, agentsData] = await Promise.all([
-      fetch('/api/runs/counts').then(r => r.json()),
-      fetch('/api/agents/?per_page=100').then(r => r.json()),
-    ]);
+    const [runCounts, agentsData, clustersData, healthData] =
+      await Promise.all([
+        fetch('/api/runs/counts').then(r => r.json()),
+        fetch('/api/agents/?per_page=100').then(r => r.json()),
+        fetch('/api/clusters/?per_page=100').then(r => r.json()),
+        fetch('/api/clusters/health/all').then(r => r.json())
+          .catch(() => ({})),
+      ]);
+
     const agents = agentsData.items || agentsData;
+    const totalAgents = agents.length;
+    const busyIds = new Set(runCounts.busy_agent_ids || []);
+    const freeAgents = agents.filter(
+      a => !busyIds.has(a.id)).length;
     const activeRuns = runCounts.running || 0;
-    const onlineAgents = agents.filter(a => a.status === 'online').length;
+
+    const clusters = clustersData.items || [];
+    const totalClusters = clusters.length;
+    let healthyClusters = 0;
+    let monitoredClusters = 0;
+    for (const cl of clusters) {
+      const hd = healthData[String(cl.id)];
+      if (!hd || !hd.nodes || !hd.nodes.length) continue;
+      monitoredClusters++;
+      let hasIssue = false;
+      for (const node of hd.nodes) {
+        const fatals = (node.fatals || {}).fatal_logs || 0;
+        const ooms = (node.crashes || {}).oom_kills || 0;
+        if (fatals > 0 || ooms > 0) { hasIssue = true; break; }
+      }
+      if (!hasIssue) healthyClusters++;
+    }
+
+    const cb = document.getElementById('badge-clusters');
+    if (cb) {
+      if (totalClusters > 0) {
+        const dot = monitoredClusters > 0
+          ? (healthyClusters === monitoredClusters ? 'live' : 'warn')
+          : 'idle';
+        cb.innerHTML =
+          `<span class="badge-dot ${dot}"></span>` +
+          `<span class="badge-num">${monitoredClusters}</span>` +
+          `<span class="badge-sep">/</span>` +
+          `<span>${totalClusters}</span>`;
+        cb.style.display = '';
+      } else {
+        cb.style.display = 'none';
+      }
+    }
+
+    const ab = document.getElementById('badge-agents');
+    if (ab) {
+      const dot = freeAgents > 0 ? 'live' : 'idle';
+      ab.innerHTML =
+        `<span class="badge-dot ${dot}"></span>` +
+        `<span class="badge-num">${freeAgents}</span>` +
+        `<span class="badge-sep">/</span>` +
+        `<span>${totalAgents}</span>`;
+      ab.style.display = totalAgents > 0 ? '' : 'none';
+    }
 
     const rb = document.getElementById('badge-runs');
-    const ab = document.getElementById('badge-agents');
     if (rb) {
-      rb.textContent = activeRuns;
-      rb.style.display = activeRuns > 0 ? '' : 'none';
-    }
-    if (ab) {
-      ab.textContent = onlineAgents;
-      ab.style.display = onlineAgents > 0 ? '' : 'none';
+      if (activeRuns > 0) {
+        rb.innerHTML =
+          `<span class="badge-dot live"></span>` +
+          `<span class="badge-num">${activeRuns}</span>`;
+        rb.style.display = '';
+      } else {
+        rb.style.display = 'none';
+      }
     }
   } catch (_) {}
 }

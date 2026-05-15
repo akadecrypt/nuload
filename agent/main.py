@@ -3,32 +3,29 @@ from __future__ import annotations
 
 import logging
 import threading
-import uuid
+from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from prometheus_client import Gauge, generate_latest, CONTENT_TYPE_LATEST
 from pydantic import BaseModel
 
 from agent.config import WorkloadConfig
+from agent.logging_setup import setup_agent_logging
 from agent.s3_engine import WorkloadEngine
 from agent.workflow_engine import WorkflowEngine as WFEngine
 
-logging.basicConfig(
-  level=logging.INFO,
-  format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-)
+setup_agent_logging()
 logger = logging.getLogger("nuload.agent")
 
 app = FastAPI(
   title="NuLoad Agent",
   description="Standalone S3 load generator",
-  version="0.1.0",
+  version="0.2.0",
 )
 
-_engine: WorkloadEngine | None = None
+_engines: dict[int, WorkloadEngine] = {}
 _engine_lock = threading.Lock()
-_run_token: str | None = None
 
 _wf_engine: WFEngine | None = None
 _wf_lock = threading.Lock()
@@ -44,116 +41,192 @@ agent_latency = Gauge(
   ["operation", "percentile"],
 )
 
+_IDLE_RESPONSE = {
+  "state": "idle",
+  "run_id": None,
+  "elapsed_secs": 0,
+  "operations": {},
+  "errors": {},
+  "known_keys": 0,
+}
+
+
+def _active_engines() -> dict[int, WorkloadEngine]:
+  """Return engines that are not idle (running, initializing, etc.)."""
+  return {
+    rid: eng for rid, eng in _engines.items()
+    if eng.state in ("running", "initializing")
+  }
+
 
 def _update_prometheus():
-  """Sync engine stats into Prometheus gauges."""
-  if _engine is None:
-    return
-  stats = _engine.get_stats()
-  for op_name, op_data in stats.get("operations", {}).items():
-    agent_ops.labels(operation=op_name, status="total").set(
-      op_data["total"]
-    )
-    agent_ops.labels(operation=op_name, status="pass").set(
-      op_data["pass"]
-    )
-    agent_ops.labels(operation=op_name, status="fail").set(
-      op_data["fail"]
-    )
-    for pct_key, pct_val in op_data.get("latency_ms", {}).items():
-      agent_latency.labels(
-        operation=op_name, percentile=pct_key
-      ).set(pct_val)
+  """Sync engine stats into Prometheus gauges across all engines."""
+  for engine in _engines.values():
+    stats = engine.get_stats()
+    for op_name, op_data in stats.get("operations", {}).items():
+      agent_ops.labels(operation=op_name, status="total").set(
+        op_data["total"]
+      )
+      agent_ops.labels(operation=op_name, status="pass").set(
+        op_data["pass"]
+      )
+      agent_ops.labels(operation=op_name, status="fail").set(
+        op_data["fail"]
+      )
+      for pct_key, pct_val in op_data.get("latency_ms", {}).items():
+        agent_latency.labels(
+          operation=op_name, percentile=pct_key
+        ).set(pct_val)
 
 
 @app.post("/start")
 async def start_workload(config: WorkloadConfig):
   """Accept a workload config and begin executing S3 operations.
 
-  Returns immediately -- bucket init and seeding run in a
-  background thread. The engine state transitions from
-  'initializing' to 'running' (or 'failed').
+  Supports concurrent runs: rejects only if the same run_id is
+  already active, not if other runs are running.
   """
-  global _engine, _run_token
+  run_id = config.run_id
+  ep_count = len(config.endpoints) if config.endpoints else 1
   logger.info(
-    f"START request: run_id={config.run_id}, "
-    f"endpoint={config.credentials.endpoint_url}, "
-    f"concurrency={config.concurrency}, "
-    f"duration={config.duration_secs}s, "
-    f"buckets={config.num_buckets}, "
-    f"obj_size={config.object_min_bytes}-{config.object_max_bytes}B"
+    f"START request: run_id={run_id} | "
+    f"portal={config.portal_url} | "
+    f"endpoints={ep_count} | "
+    f"concurrency={config.concurrency} | "
+    f"duration={config.duration_secs}s | "
+    f"buckets={config.num_buckets} | "
+    f"obj_size={config.object_min_bytes}-{config.object_max_bytes}B | "
+    f"ops=[put={config.operation_mix.put_object},"
+    f"get={config.operation_mix.get_object},"
+    f"head={config.operation_mix.head_object},"
+    f"copy={config.operation_mix.copy_object},"
+    f"list={config.operation_mix.list_objects},"
+    f"del={config.operation_mix.delete_object},"
+    f"mpu={config.operation_mix.multipart_upload}]"
   )
   with _engine_lock:
-    if _engine is not None and _engine.state in (
+    existing = _engines.get(run_id)
+    if existing is not None and existing.state in (
       "running", "initializing",
     ):
       logger.warning(
-        f"Rejected START: workload already active "
-        f"(run_id={_engine.config.run_id}, "
-        f"state={_engine.state})"
+        f"Rejected START: run_id={run_id} already active "
+        f"(state={existing.state})"
       )
       raise HTTPException(
         status_code=409,
-        detail="Workload already running, stop it first",
+        detail=f"Run {run_id} already active, stop it first",
       )
-    _run_token = uuid.uuid4().hex[:12]
-    _engine = WorkloadEngine(config)
-    _engine.start()
+    engine = WorkloadEngine(config)
+    _engines[run_id] = engine
+    engine.start()
+
+  active = _active_engines()
   logger.info(
-    f"Workload ACCEPTED: run_id={config.run_id}, "
-    f"token={_run_token} (initializing in background)"
+    f"Workload ACCEPTED: run_id={run_id} "
+    f"(total active engines: {len(active)})"
   )
-  return {"status": "started", "token": _run_token}
+  return {"status": "started", "run_id": run_id}
 
 
 @app.post("/stop")
-async def stop_workload():
-  """Stop the currently running workload."""
-  global _engine
-  run_id = _engine.config.run_id if _engine else None
-  logger.info(f"STOP request received (current run_id={run_id})")
+async def stop_workload(
+  run_id: Optional[int] = Query(default=None),
+):
+  """Stop a running workload.
+
+  Args:
+    run_id: Specific run to stop. If omitted, stops ALL active engines.
+  """
+  logger.info(f"STOP request received (run_id={run_id})")
   with _engine_lock:
-    if _engine is None or _engine.state not in (
-      "running", "initializing",
-    ):
-      logger.warning(
-        f"Rejected STOP: engine state is "
-        f"'{_engine.state if _engine else 'None'}'"
+    if run_id is not None:
+      engine = _engines.get(run_id)
+      if engine is None or engine.state not in (
+        "running", "initializing",
+      ):
+        state = engine.state if engine else "not found"
+        logger.warning(
+          f"Rejected STOP: run_id={run_id} state={state}"
+        )
+        raise HTTPException(
+          status_code=400,
+          detail=f"Run {run_id} is not active ({state})",
+        )
+      elapsed = engine.elapsed_secs
+      engine.stop()
+      logger.info(
+        f"Workload STOPPED: run_id={run_id}, "
+        f"elapsed={elapsed:.1f}s"
       )
+      return {"status": "stopped", "run_id": run_id}
+
+    active = _active_engines()
+    if not active:
       raise HTTPException(
-        status_code=400, detail="No workload running"
+        status_code=400, detail="No workload running",
       )
-    elapsed = _engine.elapsed_secs
-    _engine.stop()
-  logger.info(
-    f"Workload STOPPED: run_id={run_id}, "
-    f"elapsed={elapsed:.1f}s"
-  )
-  return {"status": "stopped"}
+    stopped_ids = []
+    for rid, eng in active.items():
+      eng.stop()
+      stopped_ids.append(rid)
+      logger.info(
+        f"Workload STOPPED: run_id={rid}, "
+        f"elapsed={eng.elapsed_secs:.1f}s"
+      )
+  return {"status": "stopped", "run_ids": stopped_ids}
 
 
 @app.get("/status")
-async def get_status():
-  """Return current agent state and live stats."""
-  if _engine is None:
-    return {
-      "state": "idle",
-      "run_id": None,
-      "elapsed_secs": 0,
-      "operations": {},
-      "errors": {},
-      "known_keys": 0,
-    }
+async def get_status(
+  run_id: Optional[int] = Query(default=None),
+):
+  """Return current agent state and live stats.
+
+  Args:
+    run_id: If provided, return stats for that specific run only.
+      If omitted, return backward-compatible single-engine response
+      plus an 'engines' key listing all active engines.
+  """
+  if run_id is not None:
+    engine = _engines.get(run_id)
+    if engine is None:
+      return dict(_IDLE_RESPONSE, run_id=run_id)
+    _update_prometheus()
+    return engine.get_stats()
+
   _update_prometheus()
-  return _engine.get_stats()
+  active = {
+    rid: eng for rid, eng in _engines.items()
+    if eng.state != "idle"
+  }
+
+  if not active:
+    return dict(_IDLE_RESPONSE)
+
+  engines_list = [eng.get_stats() for eng in active.values()]
+
+  if len(active) == 1:
+    primary = engines_list[0]
+    primary["engines"] = engines_list
+    return primary
+
+  primary = engines_list[0]
+  primary["engines"] = engines_list
+  return primary
 
 
 @app.get("/health")
 async def health_check():
   """Simple health check endpoint."""
+  active = _active_engines()
+  if not active:
+    return {"status": "ok", "state": "idle"}
+  states = [eng.state for eng in active.values()]
   return {
     "status": "ok",
-    "state": _engine.state if _engine else "idle",
+    "state": states[0] if len(states) == 1 else "running",
+    "active_runs": len(active),
   }
 
 

@@ -1,4 +1,4 @@
-import { api, toast } from './api.js';
+import { api, toast, utcToLocal } from './api.js';
 
 let _autoRefreshTimer = null;
 const AUTO_REFRESH_INTERVAL = 15_000;
@@ -85,7 +85,9 @@ function buildHeader(run) {
           <svg viewBox="0 0 16 16" width="13" height="13" style="margin-right:2px"><path d="M13.65 2.35A7 7 0 1 0 15 8h-2a5 5 0 1 1-1-3.35L10 7h6V1z" fill="currentColor"/></svg>
           Refresh
         </button>
-        ${run.status === 'running' ? `<button class="btn btn-xs btn-danger" id="rd-stop">Stop Run</button>` : ''}
+        ${run.status === 'running' ? `<button class="btn btn-xs btn-warning" id="rd-pause">Pause Run</button>` : ''}
+        ${run.status === 'paused' ? `<button class="btn btn-xs btn-success" id="rd-resume">Resume Run</button>` : ''}
+        ${['running', 'paused'].includes(run.status) ? `<button class="btn btn-xs btn-danger" id="rd-stop">Stop Run</button>` : ''}
       </div>
     </div>
     <div class="rd-title-row">
@@ -93,8 +95,8 @@ function buildHeader(run) {
         <h2 class="rd-title">Run #${run.id} — ${run.profile_name || 'Unnamed'}</h2>
         <div class="rd-subtitle">
           Agent: ${agentLabel}
-          &nbsp;·&nbsp; Created: ${run.created_at}
-          ${run.started_at ? `&nbsp;·&nbsp; Started: ${run.started_at.replace('T', ' ').slice(0, 19)}` : ''}
+          &nbsp;·&nbsp; Created: ${utcToLocal(run.created_at)}
+          ${run.started_at ? `&nbsp;·&nbsp; Started: ${utcToLocal(run.started_at)}` : ''}
         </div>
       </div>
       <span class="badge badge-${run.status}" style="font-size:13px;padding:5px 14px">${run.status}</span>
@@ -103,9 +105,11 @@ function buildHeader(run) {
     ${progressBarHTML(pct,
       run.status === 'running'
         ? `${pct.toFixed(1)}% — ${fmtDuration(elapsed)} elapsed · ${fmtDuration(remaining)} remaining`
-        : run.status === 'completed'
-          ? `Completed in ${fmtDuration(elapsed)}`
-          : `${fmtDuration(elapsed)} elapsed`
+        : run.status === 'paused'
+          ? `Paused — ${fmtDuration(elapsed)} elapsed · ${fmtDuration(remaining)} remaining`
+          : run.status === 'completed'
+            ? `Completed in ${fmtDuration(elapsed)}`
+            : `${fmtDuration(elapsed)} elapsed`
     )}
   </div>`;
 }
@@ -526,12 +530,20 @@ function buildChartsSection(run) {
         <canvas id="chart-fail-ratio"></canvas>
       </div>
       <div class="rd-chart-card">
-        <div class="rd-chart-title">Cluster FATALs</div>
-        <canvas id="chart-fatals"></canvas>
+        <div class="rd-chart-title">Cluster CPU %</div>
+        <canvas id="chart-cluster-cpu"></canvas>
       </div>
       <div class="rd-chart-card">
-        <div class="rd-chart-title">Process Crashes & OOM</div>
-        <canvas id="chart-crashes"></canvas>
+        <div class="rd-chart-title">Cluster Memory %</div>
+        <canvas id="chart-cluster-mem"></canvas>
+      </div>
+      <div class="rd-chart-card">
+        <div class="rd-chart-title">Cluster Disk %</div>
+        <canvas id="chart-cluster-disk"></canvas>
+      </div>
+      <div class="rd-chart-card">
+        <div class="rd-chart-title">Network RX / TX (bytes/s)</div>
+        <canvas id="chart-cluster-net"></canvas>
       </div>
     </div>
   </div>`;
@@ -624,19 +636,26 @@ function fmtBytesAxis(value) {
 async function renderCharts(run) {
   const rid = run.id;
   const now = Math.floor(Date.now() / 1000);
+  function _asUtc(ts) {
+    let s = String(ts).trim();
+    if (!s.includes('T')) s = s.replace(' ', 'T');
+    if (!s.endsWith('Z') && !s.includes('+')) s += 'Z';
+    return new Date(s).getTime();
+  }
   let startTs;
   if (run.started_at) {
-    startTs = Math.floor(new Date(run.started_at).getTime() / 1000);
+    startTs = Math.floor(_asUtc(run.started_at) / 1000);
   } else {
     startTs = now - 3600;
   }
   const end = run.status === 'running' ? String(now) : String(
-    run.stopped_at ? Math.floor(new Date(run.stopped_at).getTime() / 1000) + 120 : now,
+    run.stopped_at ? Math.floor(_asUtc(run.stopped_at) / 1000) + 120 : now,
   );
   const start = String(startTs - 60);
   const duration = parseInt(end) - parseInt(start);
   const step = duration > 7200 ? '60s' : duration > 1800 ? '30s' : '15s';
 
+  const cid = run.cluster_id;
   const queries = {
     opsRate:  `nuload_s3_ops_rate{run_id="${rid}"}`,
     latP95:   `nuload_s3_latency_ms{run_id="${rid}", percentile="p95"}`,
@@ -644,8 +663,13 @@ async function renderCharts(run) {
     writeMbps: `nuload_s3_write_throughput_mbps{run_id="${rid}"}`,
     bytesWritten: `nuload_s3_bytes_written_total{run_id="${rid}"}`,
     failRatio: `nuload_s3_fail_ratio{run_id="${rid}"} * 100`,
-    fatals:   `nuload_cluster_fatals_total{run_id="${rid}"}`,
-    crashes:  `nuload_cluster_crashes_total{run_id="${rid}"}`,
+    ...(cid ? {
+      clusterCpu:  `nuload_cluster_cpu_percent{cluster_id="${cid}"}`,
+      clusterMem:  `nuload_cluster_mem_percent{cluster_id="${cid}"}`,
+      clusterDisk: `nuload_cluster_disk_percent{cluster_id="${cid}"}`,
+      clusterNetRx: `nuload_node_net_rx_bytes_sec{cluster_id="${cid}"}`,
+      clusterNetTx: `nuload_node_net_tx_bytes_sec{cluster_id="${cid}"}`,
+    } : {}),
   };
 
   const results = {};
@@ -700,13 +724,85 @@ async function renderCharts(run) {
   const failDs = promToDatasets(results.failRatio, OP_COLORS);
   buildChart('chart-fail-ratio', failDs, '%');
 
-  const fatalDs = promToDatasets(results.fatals, {});
-  fatalDs.forEach(ds => { ds.borderColor = '#f87171'; ds.backgroundColor = '#f8717120'; });
-  buildChart('chart-fatals', fatalDs, 'count');
+  const NODE_COLORS = [
+    '#22a7f0', '#36b37e', '#8777d9', '#ffab00',
+    '#ff5630', '#6366f1', '#ec4899', '#14b8a6',
+    '#f59e0b', '#8b5cf6', '#ef4444', '#06b6d4',
+  ];
+  function nodeColorMap(series) {
+    const map = {};
+    const nodes = [...new Set(
+      series.map(s => s.metric?.node || 'unknown')
+    )];
+    nodes.forEach((n, i) => { map[n] = NODE_COLORS[i % NODE_COLORS.length]; });
+    return map;
+  }
 
-  const crashDs = promToDatasets(results.crashes, {});
-  crashDs.forEach(ds => { ds.borderColor = '#fbbf24'; ds.backgroundColor = '#fbbf2420'; });
-  buildChart('chart-crashes', crashDs, 'count');
+  if (cid) {
+    const cpuDs = promToDatasets(results.clusterCpu || [], nodeColorMap(results.clusterCpu || []));
+    buildChart('chart-cluster-cpu', cpuDs, '%');
+
+    const memDs = promToDatasets(results.clusterMem || [], nodeColorMap(results.clusterMem || []));
+    buildChart('chart-cluster-mem', memDs, '%');
+
+    const diskDs = promToDatasets(results.clusterDisk || [], nodeColorMap(results.clusterDisk || []));
+    buildChart('chart-cluster-disk', diskDs, '%');
+
+    const netRx = (results.clusterNetRx || []).map(s => ({
+      ...s, metric: { ...s.metric, node: (s.metric?.node || '?') + ' RX' },
+    }));
+    const netTx = (results.clusterNetTx || []).map(s => ({
+      ...s, metric: { ...s.metric, node: (s.metric?.node || '?') + ' TX' },
+    }));
+    const netAll = [...netRx, ...netTx];
+    const netDs = promToDatasets(netAll, nodeColorMap(netAll));
+    netDs.forEach(ds => {
+      if (ds.label.includes('TX')) {
+        ds.borderDash = [5, 3];
+      }
+    });
+    const netCanvas = document.getElementById('chart-cluster-net');
+    if (netCanvas) {
+      const existingNet = Chart.getChart(netCanvas);
+      if (existingNet) existingNet.destroy();
+      if (netDs.length) {
+        const chart = new Chart(netCanvas, {
+          type: 'line',
+          data: { datasets: netDs },
+          options: {
+            ...darkChartOptions(''),
+            scales: {
+              ...darkChartOptions('').scales,
+              y: {
+                ...darkChartOptions('').scales.y,
+                ticks: {
+                  color: '#4f6080', font: { size: 10 },
+                  callback: fmtBytesAxis,
+                },
+              },
+            },
+          },
+        });
+        _activeCharts.push(chart);
+      } else {
+        netCanvas.parentElement.querySelector('.rd-chart-title')
+          .insertAdjacentHTML('afterend',
+            '<div class="rd-chart-empty">No data available</div>');
+        netCanvas.style.display = 'none';
+      }
+    }
+  } else {
+    ['chart-cluster-cpu', 'chart-cluster-mem',
+     'chart-cluster-disk', 'chart-cluster-net'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.parentElement.querySelector('.rd-chart-title')
+          .insertAdjacentHTML('afterend',
+            '<div class="rd-chart-empty">No cluster linked to this run</div>');
+        el.style.display = 'none';
+      }
+    });
+  }
 }
 
 function destroyCharts() {
@@ -805,6 +901,36 @@ function paintDetail(container, run) {
       toast(err.message, 'error');
       btn.disabled = false;
       btn.textContent = 'Stop Run';
+    }
+  });
+  container.querySelector('#rd-pause')?.addEventListener('click', async () => {
+    const btn = container.querySelector('#rd-pause');
+    btn.disabled = true;
+    btn.textContent = 'Pausing...';
+    try {
+      await api.runs.pause(run.id);
+      toast('Run paused', 'success');
+      const updated = await api.runs.get(run.id);
+      paintDetail(container, updated);
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Pause Run';
+    }
+  });
+  container.querySelector('#rd-resume')?.addEventListener('click', async () => {
+    const btn = container.querySelector('#rd-resume');
+    btn.disabled = true;
+    btn.textContent = 'Resuming...';
+    try {
+      await api.runs.resume(run.id);
+      toast('Run resumed', 'success');
+      const updated = await api.runs.get(run.id);
+      paintDetail(container, updated);
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Resume Run';
     }
   });
   wireErrorFilters(container);

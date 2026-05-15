@@ -236,7 +236,9 @@ function runRow(r) {
     : (r.agent_host || '-');
 
   const isQueued = r.status === 'queued';
+  const isPaused = r.status === 'paused';
   const activeCls = r.status === 'running' ? ' run-row-active'
+    : isPaused ? ' run-row-active'
     : isQueued ? ' run-row-queued' : '';
   const checked = _runSelected.has(r.id) ? 'checked' : '';
   const selectedCls = _runSelected.has(r.id) ? ' row-selected' : '';
@@ -275,6 +277,14 @@ function runRow(r) {
     <td class="col-actions" onclick="event.stopPropagation()">
       <div class="row-actions" style="opacity:1">
         ${r.status === 'running' ? `
+          <button class="btn btn-xs btn-warning"
+            data-pause="${r.id}">Pause</button>
+          <button class="btn btn-xs btn-danger"
+            data-stop="${r.id}">Stop</button>
+        ` : ''}
+        ${r.status === 'paused' ? `
+          <button class="btn btn-xs btn-success"
+            data-resume="${r.id}">Resume</button>
           <button class="btn btn-xs btn-danger"
             data-stop="${r.id}">Stop</button>
         ` : ''}
@@ -310,6 +320,26 @@ function wireRunEvents(container) {
       try {
         await api.runs.stop(b.dataset.stop);
         toast('Run stopped', 'success');
+        loadRuns(container);
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  });
+  container.querySelectorAll('#runs-tbody [data-pause]').forEach(b => {
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api.runs.pause(b.dataset.pause);
+        toast('Run paused', 'success');
+        loadRuns(container);
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  });
+  container.querySelectorAll('#runs-tbody [data-resume]').forEach(b => {
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api.runs.resume(b.dataset.resume);
+        toast('Run resumed', 'success');
         loadRuns(container);
       } catch (err) { toast(err.message, 'error'); }
     });

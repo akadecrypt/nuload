@@ -300,15 +300,39 @@ function renderAgentRows(container, agents, extras) {
 async function loadAgents(container) {
   const tbody = container.querySelector('#agents-tbody');
   try {
-    const data = await api.agents.list(_agentsPage, AGENTS_PER_PAGE);
-    const agentList = data.items || data;
-    const agents = agentList.map(a => ({
-      id: a.id, host: a.host, port: a.port,
-      label: a.label, group_name: a.group_name || '',
-      status: a.status, last_seen: a.last_seen,
-    }));
+    const [data, fleet] = await Promise.all([
+      api.agents.list(_agentsPage, AGENTS_PER_PAGE),
+      api.agents.fleetStatus().catch(() => null),
+    ]);
 
-    renderAgentRows(container, agents, {});
+    const extras = {};
+    let agents;
+
+    if (fleet) {
+      for (const entry of fleet) {
+        const sys = entry.system_info
+          ? { reachable: true, ...entry.system_info }
+          : null;
+        const workload = entry.live_status
+          ? { reachable: true, ...entry.live_status }
+          : null;
+        extras[entry.id] = { sys, workload };
+      }
+      agents = fleet.map(a => ({
+        id: a.id, host: a.host, port: a.port,
+        label: a.label, group_name: a.group_name || '',
+        status: a.status, last_seen: a.last_seen,
+      }));
+    } else {
+      const agentList = data.items || data;
+      agents = agentList.map(a => ({
+        id: a.id, host: a.host, port: a.port,
+        label: a.label, group_name: a.group_name || '',
+        status: a.status, last_seen: a.last_seen,
+      }));
+    }
+
+    renderAgentRows(container, agents, extras);
 
     const pgWrap = container.querySelector('#agents-pagination');
     if (pgWrap && data.pages) {
@@ -319,26 +343,6 @@ async function loadAgents(container) {
         loadAgents(container);
       });
     }
-
-    api.agents.fleetStatus().then(fleet => {
-      if (!container.querySelector('#agents-tbody')) return;
-      const extras = {};
-      for (const entry of fleet) {
-        const sys = entry.system_info
-          ? { reachable: true, ...entry.system_info }
-          : null;
-        const workload = entry.live_status
-          ? { reachable: true, ...entry.live_status }
-          : null;
-        extras[entry.id] = { sys, workload };
-      }
-      const liveAgents = fleet.map(a => ({
-        id: a.id, host: a.host, port: a.port,
-        label: a.label, group_name: a.group_name || '',
-        status: a.status, last_seen: a.last_seen,
-      }));
-      renderAgentRows(container, liveAgents, extras);
-    }).catch(() => {});
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="9" class="list-empty">
       <p>${err.message}</p></td></tr>`;

@@ -1,10 +1,14 @@
-"""Cluster CRUD endpoints."""
+"""Cluster CRUD + health endpoints."""
 import json
-from typing import List
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Optional
 
 import math
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
 from app.db import get_db
 from app.models import (
@@ -13,8 +17,19 @@ from app.models import (
   ClusterOut,
   ClusterUpdate,
 )
+from app.services.cluster_monitor import (
+  get_all_cached_health,
+  get_cached_health,
+  probe_cluster_health,
+  resolve_cluster_ips,
+)
+
+logger = logging.getLogger("nuload.clusters")
 
 router = APIRouter()
+
+_active_probes: Dict[int, dict] = {}
+_probe_lock = threading.Lock()
 
 
 def _row_to_cluster(row) -> ClusterOut:
@@ -92,6 +107,11 @@ async def create_cluster(body: ClusterCreate):
       "SELECT * FROM clusters WHERE id = ?",
       (cursor.lastrowid,),
     ).fetchone()
+  ep_count = len(body.config.endpoints) if body.config else 0
+  logger.info(
+    f"Cluster CREATED: id={cursor.lastrowid} "
+    f"name='{body.name}' endpoints={ep_count}"
+  )
   return _row_to_cluster(row)
 
 
@@ -134,6 +154,9 @@ async def update_cluster(cluster_id: int, body: ClusterUpdate):
       "SELECT * FROM clusters WHERE id = ?",
       (cluster_id,),
     ).fetchone()
+  logger.info(
+    f"Cluster UPDATED: id={cluster_id} name='{name}'"
+  )
   return _row_to_cluster(row)
 
 
@@ -151,3 +174,228 @@ async def delete_cluster(cluster_id: int):
     raise HTTPException(
       status_code=404, detail="Cluster not found",
     )
+  logger.info(f"Cluster DELETED: id={cluster_id}")
+
+
+@router.get("/health/all")
+async def all_cluster_health():
+  """Return cached health for ALL clusters in one call.
+
+  Returns:
+    Dict mapping cluster_id (str) to its last health probe result.
+  """
+  return get_all_cached_health()
+
+
+# -------------------------------------------------------------------
+#  Health & discovery endpoints
+# -------------------------------------------------------------------
+
+_health_executor = ThreadPoolExecutor(max_workers=2)
+
+
+def _get_cluster_config(cluster_id: int) -> dict:
+  """Load and parse a cluster's config by ID."""
+  with get_db() as conn:
+    row = conn.execute(
+      "SELECT config_json FROM clusters "
+      "WHERE id = ? AND COALESCE(deleted, 0) = 0",
+      (cluster_id,),
+    ).fetchone()
+  if not row:
+    raise HTTPException(
+      status_code=404, detail="Cluster not found",
+    )
+  return json.loads(row["config_json"])
+
+
+def _run_probe_in_background(cluster_id: int, cfg: dict):
+  """Execute a health probe in a background thread.
+
+  Updates _active_probes with progress and final result so the
+  status endpoint can report what's happening.
+  """
+  with _probe_lock:
+    _active_probes[cluster_id] = {
+      "status": "running",
+      "started_at": time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+      "message": "Probe started",
+    }
+  try:
+    result = probe_cluster_health(cluster_id, cfg)
+    with _probe_lock:
+      _active_probes[cluster_id] = {
+        "status": "completed",
+        "completed_at": time.strftime(
+          "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "elapsed_secs": result.get("elapsed_secs", 0),
+        "node_count": len(result.get("nodes", [])),
+      }
+  except Exception as err:
+    logger.error(f"Background probe for cluster {cluster_id}: {err}")
+    with _probe_lock:
+      _active_probes[cluster_id] = {
+        "status": "failed",
+        "error": str(err),
+        "completed_at": time.strftime(
+          "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+      }
+
+
+def _run_discover_in_background(cluster_id: int, cfg: dict):
+  """Execute discovery in a background thread."""
+  cluster_ips = cfg.get("cluster_ips", [])
+  with _probe_lock:
+    _active_probes[cluster_id] = {
+      "status": "discovering",
+      "started_at": time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+      "message": "Discovery started",
+    }
+  try:
+    resolve_cluster_ips(
+      cluster_ips,
+      pc_user=cfg.get("pc_user", "admin"),
+      pc_password=cfg.get("pc_password", ""),
+      configured_endpoints=cfg.get("endpoints", []),
+      ssh_user=cfg.get("ssh_user", "nutanix"),
+      ssh_password=cfg.get("ssh_password", ""),
+    )
+    with _probe_lock:
+      _active_probes[cluster_id] = {
+        "status": "completed",
+        "completed_at": time.strftime(
+          "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+      }
+  except Exception as err:
+    logger.error(
+      f"Background discover for cluster {cluster_id}: {err}")
+    with _probe_lock:
+      _active_probes[cluster_id] = {
+        "status": "failed",
+        "error": str(err),
+        "completed_at": time.strftime(
+          "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+      }
+
+
+@router.post("/{cluster_id}/discover")
+async def discover_cluster(cluster_id: int):
+  """Trigger discovery in the background and return immediately.
+
+  Returns:
+    Acknowledgement dict with triggered status.
+  """
+  cfg = _get_cluster_config(cluster_id)
+  cluster_ips = cfg.get("cluster_ips", [])
+  if not cluster_ips:
+    return {
+      "cluster_id": cluster_id,
+      "error": "No PC/PE IPs configured on this cluster",
+    }
+
+  with _probe_lock:
+    active = _active_probes.get(cluster_id, {})
+    if active.get("status") in ("running", "discovering"):
+      return {
+        "cluster_id": cluster_id,
+        "status": "already_running",
+        "message": (
+          f"A {active['status']} operation is already in "
+          f"progress (started {active.get('started_at', '?')})"
+        ),
+      }
+
+  thread = threading.Thread(
+    target=_run_discover_in_background,
+    args=(cluster_id, cfg),
+    daemon=True,
+  )
+  thread.start()
+
+  return {
+    "cluster_id": cluster_id,
+    "status": "triggered",
+    "message": "Discovery triggered in background",
+  }
+
+
+@router.post("/{cluster_id}/health")
+async def cluster_health(cluster_id: int):
+  """Trigger a full health probe in the background.
+
+  The probe (discovery + SSH checks on all MSP workers) runs
+  in a daemon thread. Results are persisted to the DB and
+  can be polled via GET /{cluster_id}/health/cached or
+  GET /{cluster_id}/health/status.
+
+  Returns:
+    Acknowledgement dict with triggered/already_running status.
+  """
+  cfg = _get_cluster_config(cluster_id)
+  cluster_ips = cfg.get("cluster_ips", [])
+  if not cluster_ips:
+    return {
+      "cluster_id": cluster_id,
+      "error": "No PC/PE IPs configured on this cluster",
+      "nodes": [],
+      "discovery": {},
+    }
+
+  with _probe_lock:
+    active = _active_probes.get(cluster_id, {})
+    if active.get("status") in ("running", "discovering"):
+      return {
+        "cluster_id": cluster_id,
+        "status": "already_running",
+        "message": (
+          f"A probe is already in progress "
+          f"(started {active.get('started_at', '?')})"
+        ),
+      }
+
+  thread = threading.Thread(
+    target=_run_probe_in_background,
+    args=(cluster_id, cfg),
+    daemon=True,
+  )
+  thread.start()
+
+  return {
+    "cluster_id": cluster_id,
+    "status": "triggered",
+    "message": (
+      "Health probe triggered. Poll /health/cached or "
+      "/health/status for results."
+    ),
+  }
+
+
+@router.get("/{cluster_id}/health/status")
+async def cluster_health_status(cluster_id: int):
+  """Check whether a background probe is in progress."""
+  _get_cluster_config(cluster_id)
+  with _probe_lock:
+    active = _active_probes.get(cluster_id)
+  return {
+    "cluster_id": cluster_id,
+    "probe": active or {"status": "idle"},
+  }
+
+
+@router.get("/{cluster_id}/health/cached")
+async def cluster_health_cached(cluster_id: int):
+  """Return the last stored health result from DB (fast, no SSH)."""
+  _get_cluster_config(cluster_id)
+  with _probe_lock:
+    active = _active_probes.get(cluster_id, {})
+  cached = get_cached_health(cluster_id)
+  result = cached or {
+    "cluster_id": cluster_id,
+    "error": "No cached health data. Run a probe first.",
+    "nodes": [],
+    "discovery": {},
+  }
+  result["probe_status"] = active.get("status", "idle")
+  return result

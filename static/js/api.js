@@ -69,11 +69,19 @@ function qs(params) {
 
 export const api = {
   clusters: {
-    list:   (p, pp)      => request('GET', `/api/clusters/${qs({page:p, per_page:pp})}`),
-    get:    (id)         => request('GET', `/api/clusters/${id}`),
-    create: (body)       => request('POST', '/api/clusters/', body),
-    update: (id, body)   => request('PUT', `/api/clusters/${id}`, body),
-    delete: (id)         => request('DELETE', `/api/clusters/${id}`),
+    list:      (p, pp)   => request('GET', `/api/clusters/${qs({page:p, per_page:pp})}`),
+    get:       (id)      => request('GET', `/api/clusters/${id}`),
+    create:    (body)    => request('POST', '/api/clusters/', body),
+    update:    (id, body)=> request('PUT', `/api/clusters/${id}`, body),
+    delete:    (id)      => request('DELETE', `/api/clusters/${id}`),
+    discover:     (id)   => request('POST', `/api/clusters/${id}/discover`),
+    health:       (id)   => request('POST', `/api/clusters/${id}/health`),
+    healthCached: (id)   => request('GET', `/api/clusters/${id}/health/cached`),
+    healthStatus: (id)   => request('GET', `/api/clusters/${id}/health/status`),
+    healthAll:    ()     => request('GET', '/api/clusters/health/all'),
+  },
+  dashboard: {
+    summary: () => request('GET', '/api/dashboard/summary'),
   },
   profiles: {
     list:   (p, pp)      => request('GET', `/api/profiles/${qs({page:p, per_page:pp})}`),
@@ -97,14 +105,20 @@ export const api = {
     workload:    (id)       => request('GET', `/api/agents/${id}/workload`),
     system:      (id)       => request('GET', `/api/agents/${id}/system`),
     runs:        (id)       => request('GET', `/api/agents/${id}/runs`),
+    service:     (id, act)  => request('POST', `/api/agents/${id}/service/${act}`),
+    watchdog:    ()         => request('GET', '/api/agents/watchdog/status'),
   },
   runs: {
     list:    (p, pp)     => request('GET', `/api/runs/${qs({summary:true, page:p, per_page:pp})}`),
     get:     (id)        => request('GET', `/api/runs/${id}`),
     create:  (body)      => request('POST', '/api/runs/', body),
     stop:    (id)        => request('POST', `/api/runs/${id}/stop`),
+    pause:   (id)        => request('POST', `/api/runs/${id}/pause`),
+    resume:  (id)        => request('POST', `/api/runs/${id}/resume`),
     refresh: (id)        => request('POST', `/api/runs/${id}/refresh`),
     counts:  ()          => request('GET', '/api/runs/counts'),
+    pauseAgent:  (id, aid) => request('POST', `/api/runs/${id}/agents/${aid}/pause`),
+    resumeAgent: (id, aid) => request('POST', `/api/runs/${id}/agents/${aid}/resume`),
   },
   workflows: {
     list:    (p, pp)     => request('GET', `/api/workflows/${qs({page:p, per_page:pp})}`),
@@ -125,6 +139,18 @@ export const api = {
       request('GET', `/api/prometheus/query_range?query=${encodeURIComponent(query)}&start=${start}&end=${end}&step=${step}`),
   },
 };
+
+export function utcToLocal(iso) {
+  if (!iso) return '';
+  let s = String(iso).trim();
+  if (!s.includes('T')) s = s.replace(' ', 'T');
+  if (!s.endsWith('Z') && !s.includes('+')) s += 'Z';
+  const d = new Date(s);
+  if (isNaN(d)) return iso;
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
+    + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 
 export function buildPagination(data, onPage) {
   const { page, pages, total, per_page } = data;

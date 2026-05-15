@@ -1,0 +1,417 @@
+{
+  "uid": "nuload-cluster-health",
+  "title": "Cluster Health - NuLoad Objects",
+  "tags": ["nuload", "cluster", "health", "objects"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "cluster_id",
+        "label": "Cluster",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+        "query": "label_values(nuload_cluster_cpu_percent, cluster_id)",
+        "refresh": 2,
+        "includeAll": true,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "node",
+        "label": "Node",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+        "query": "label_values(nuload_cluster_cpu_percent{cluster_id=~\"$cluster_id\"}, node)",
+        "refresh": 2,
+        "includeAll": true,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "run_id",
+        "label": "Run",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+        "query": "label_values(nuload_cluster_fatals_total, run_id)",
+        "refresh": 2,
+        "includeAll": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 100,
+      "title": "Health Overview",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false
+    },
+    {
+      "id": 1,
+      "title": "Total FATALs",
+      "type": "stat",
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(nuload_cluster_fatal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}) or vector(0)", "legendFormat": "FATALs" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 1 }, { "color": "#f87171", "value": 5 }] },
+          "noValue": "0"
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value_and_name" }
+    },
+    {
+      "id": 2,
+      "title": "Total Crash Signals",
+      "type": "stat",
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 1 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(nuload_cluster_crash_signal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}) or vector(0)", "legendFormat": "Crashes" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 1 }, { "color": "#f87171", "value": 3 }] },
+          "noValue": "0"
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value_and_name" }
+    },
+    {
+      "id": 3,
+      "title": "Total OOM Kills",
+      "type": "stat",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 1 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "sum(nuload_cluster_oom_kills{cluster_id=~\"$cluster_id\", node=~\"$node\"}) or vector(0)", "legendFormat": "OOM Kills" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 1 }, { "color": "#f87171", "value": 3 }] },
+          "noValue": "0"
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value_and_name" }
+    },
+    {
+      "id": 4,
+      "title": "Services Running",
+      "type": "stat",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "avg(nuload_cluster_services_running{cluster_id=~\"$cluster_id\", node=~\"$node\"}) or vector(0)", "legendFormat": "Avg Services" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "steps": [{ "color": "#f87171", "value": null }, { "color": "#fbbf24", "value": 3 }, { "color": "#34d399", "value": 5 }] },
+          "noValue": "0"
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value_and_name" }
+    },
+    {
+      "id": 5,
+      "title": "Avg CPU %",
+      "type": "gauge",
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 1 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "avg(nuload_cluster_cpu_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}) or vector(0)", "legendFormat": "CPU" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent", "min": 0, "max": 100,
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Avg Memory %",
+      "type": "gauge",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 1 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "avg(nuload_cluster_mem_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}) or vector(0)", "legendFormat": "Memory" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent", "min": 0, "max": 100,
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] }
+        }
+      }
+    },
+    {
+      "id": 200,
+      "title": "Resource Usage Over Time",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 },
+      "collapsed": false
+    },
+    {
+      "id": 10,
+      "title": "CPU Usage by Node (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_cpu_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "{{node}}" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent", "min": 0,
+          "custom": {
+            "drawStyle": "line", "lineWidth": 2, "fillOpacity": 20, "spanNulls": true,
+            "gradientMode": "scheme", "thresholdsStyle": { "mode": "area" },
+            "axisSoftMin": 0, "axisSoftMax": 100
+          },
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] }
+        }
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 11,
+      "title": "Memory Usage by Node (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 7 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_mem_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "{{node}}" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent", "min": 0,
+          "custom": {
+            "drawStyle": "line", "lineWidth": 2, "fillOpacity": 20, "spanNulls": true,
+            "gradientMode": "scheme", "thresholdsStyle": { "mode": "area" },
+            "axisSoftMin": 0, "axisSoftMax": 100
+          },
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] }
+        }
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 12,
+      "title": "Disk Usage by Node (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 7 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_disk_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "{{node}}" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent", "min": 0,
+          "custom": {
+            "drawStyle": "line", "lineWidth": 2, "fillOpacity": 20, "spanNulls": true,
+            "gradientMode": "scheme", "thresholdsStyle": { "mode": "area" },
+            "axisSoftMin": 0, "axisSoftMax": 100
+          },
+          "thresholds": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] }
+        }
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 300,
+      "title": "FATALs & Crashes Over Time",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 },
+      "collapsed": false
+    },
+    {
+      "id": 20,
+      "title": "FATAL Log Entries by Node",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_fatal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "FATALs: {{node}}" },
+        { "expr": "max(nuload_cluster_fatal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}) * 1.5", "legendFormat": "__ceiling" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 25, "spanNulls": true, "pointSize": 5, "showPoints": "auto" },
+          "color": { "fixedColor": "#f87171", "mode": "fixed" },
+          "noValue": "0"
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.showPoints", "value": "never" }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 21,
+      "title": "Crash Signals by Node",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_crash_signal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "Crashes: {{node}}" },
+        { "expr": "max(nuload_cluster_crash_signal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}) * 1.5", "legendFormat": "__ceiling" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 25, "spanNulls": true, "pointSize": 5, "showPoints": "auto" },
+          "color": { "fixedColor": "#fb923c", "mode": "fixed" },
+          "noValue": "0"
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.showPoints", "value": "never" }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 22,
+      "title": "OOM Kills by Node",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_oom_kills{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "OOM: {{node}}" },
+        { "expr": "max(nuload_cluster_oom_kills{cluster_id=~\"$cluster_id\", node=~\"$node\"}) * 1.5", "legendFormat": "__ceiling" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 25, "spanNulls": true, "pointSize": 5, "showPoints": "auto" },
+          "color": { "fixedColor": "#fbbf24", "mode": "fixed" },
+          "noValue": "0"
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.showPoints", "value": "never" }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 23,
+      "title": "Services Running by Node",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_services_running{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "legendFormat": "{{node}}" },
+        { "expr": "max(nuload_cluster_services_running{cluster_id=~\"$cluster_id\", node=~\"$node\"}) * 1.5", "legendFormat": "__ceiling" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15, "spanNulls": true },
+          "color": { "fixedColor": "#22a7f0", "mode": "fixed" },
+          "noValue": "0"
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
+      },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" } }
+    },
+    {
+      "id": 400,
+      "title": "Run-Linked Metrics (Background Monitor)",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 },
+      "collapsed": false
+    },
+    {
+      "id": 30,
+      "title": "FATALs per Run (Background Monitor)",
+      "description": "Data from the background monitor that runs every 30s for active runs. Labels: run_id, node, category.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 33 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_fatals_total{run_id=~\"$run_id\"}", "legendFormat": "Run {{run_id}} / {{node}} / {{category}}" },
+        { "expr": "max(nuload_cluster_fatals_total{run_id=~\"$run_id\"}) * 1.5", "legendFormat": "__ceiling" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15, "spanNulls": true },
+          "color": { "fixedColor": "#f87171", "mode": "fixed" },
+          "noValue": "0"
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 31,
+      "title": "Crashes & OOM per Run (Background Monitor)",
+      "description": "Data from the background monitor that runs every 30s for active runs. Labels: run_id, node, category.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 33 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_crashes_total{run_id=~\"$run_id\"}", "legendFormat": "Run {{run_id}} / {{node}} / {{category}}" },
+        { "expr": "max(nuload_cluster_crashes_total{run_id=~\"$run_id\"}) * 1.5", "legendFormat": "__ceiling" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15, "spanNulls": true },
+          "color": { "fixedColor": "#fbbf24", "mode": "fixed" },
+          "noValue": "0"
+        },
+        "overrides": [{ "matcher": { "id": "byName", "options": "__ceiling" }, "properties": [{ "id": "custom.lineWidth", "value": 0 }, { "id": "custom.fillOpacity", "value": 0 }, { "id": "custom.pointSize", "value": 0 }, { "id": "custom.hideFrom", "value": { "legend": true, "tooltip": true, "viz": false } }] }]
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 500,
+      "title": "Node Detail Table",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 41 },
+      "collapsed": false
+    },
+    {
+      "id": 40,
+      "title": "Current Node Status",
+      "description": "Latest snapshot of all MSP worker nodes with health metrics.",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 42 },
+      "datasource": { "type": "prometheus" },
+      "targets": [
+        { "expr": "nuload_cluster_cpu_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "CPU" },
+        { "expr": "nuload_cluster_mem_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "MEM" },
+        { "expr": "nuload_cluster_disk_percent{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "DISK" },
+        { "expr": "nuload_cluster_fatal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "FATAL" },
+        { "expr": "nuload_cluster_crash_signal_count{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "CRASH" },
+        { "expr": "nuload_cluster_oom_kills{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "OOM" },
+        { "expr": "nuload_cluster_services_running{cluster_id=~\"$cluster_id\", node=~\"$node\"}", "format": "table", "instant": true, "refId": "SVC" }
+      ],
+      "transformations": [
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true, "job": true, "instance": true },
+            "renameByName": {
+              "cluster_id": "Cluster", "node": "Node IP",
+              "Value #CPU": "CPU %", "Value #MEM": "Mem %", "Value #DISK": "Disk %",
+              "Value #FATAL": "FATALs", "Value #CRASH": "Crashes", "Value #OOM": "OOMs", "Value #SVC": "Services"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "center" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "CPU %" }, "properties": [{ "id": "unit", "value": "percent" }, { "id": "thresholds", "value": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] } }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } }] },
+          { "matcher": { "id": "byName", "options": "Mem %" }, "properties": [{ "id": "unit", "value": "percent" }, { "id": "thresholds", "value": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] } }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } }] },
+          { "matcher": { "id": "byName", "options": "Disk %" }, "properties": [{ "id": "unit", "value": "percent" }, { "id": "thresholds", "value": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 70 }, { "color": "#f87171", "value": 90 }] } }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } }] },
+          { "matcher": { "id": "byName", "options": "FATALs" }, "properties": [{ "id": "thresholds", "value": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#f87171", "value": 1 }] } }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } }] },
+          { "matcher": { "id": "byName", "options": "Crashes" }, "properties": [{ "id": "thresholds", "value": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#f87171", "value": 1 }] } }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } }] },
+          { "matcher": { "id": "byName", "options": "OOMs" }, "properties": [{ "id": "thresholds", "value": { "steps": [{ "color": "#34d399", "value": null }, { "color": "#fbbf24", "value": 1 }] } }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } }] }
+        ]
+      }
+    }
+  ],
+  "time": { "from": "now-3h", "to": "now" }
+}

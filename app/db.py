@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS workflows (
   created_at    TEXT    DEFAULT (datetime('now')),
   updated_at    TEXT    DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS cluster_health (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  cluster_id    INTEGER NOT NULL,
+  result_json   TEXT    NOT NULL,
+  checked_at    TEXT    DEFAULT (datetime('now')),
+  UNIQUE(cluster_id)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token         TEXT    PRIMARY KEY,
+  username      TEXT    NOT NULL,
+  created_at    REAL    NOT NULL
+);
 """
 
 
@@ -81,6 +95,8 @@ _MIGRATIONS = [
   "ALTER TABLE test_profiles ADD COLUMN deleted INTEGER DEFAULT 0",
   "ALTER TABLE test_profiles ADD COLUMN cluster_id INTEGER",
   "ALTER TABLE workflows ADD COLUMN cluster_id INTEGER",
+  "ALTER TABLE runs ADD COLUMN paused_at TEXT",
+  "ALTER TABLE runs ADD COLUMN elapsed_at_pause REAL DEFAULT 0",
 ]
 
 

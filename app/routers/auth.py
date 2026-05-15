@@ -1,4 +1,4 @@
-"""Authentication router -- simple session-based login for the portal."""
+"""Authentication router -- DB-backed session login for the portal."""
 import hashlib
 import os
 import secrets
@@ -7,6 +7,8 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
+
+from app.db import get_db
 
 router = APIRouter()
 
@@ -18,18 +20,17 @@ ADMIN_PASS_HASH = hashlib.sha256(
 SESSION_COOKIE = "nuload_session"
 SESSION_MAX_AGE = 60 * 60 * 24 * 7
 
-_sessions: dict[str, dict] = {}
-
 
 def _prune_expired():
   """Remove sessions older than SESSION_MAX_AGE."""
-  now = time.time()
-  expired = [
-    tok for tok, data in _sessions.items()
-    if now - data["created"] > SESSION_MAX_AGE
-  ]
-  for tok in expired:
-    _sessions.pop(tok, None)
+  cutoff = time.time() - SESSION_MAX_AGE
+  try:
+    with get_db() as conn:
+      conn.execute(
+        "DELETE FROM sessions WHERE created_at < ?", (cutoff,)
+      )
+  except Exception:
+    pass
 
 
 def get_current_user(request: Request) -> Optional[str]:
@@ -41,13 +42,23 @@ def get_current_user(request: Request) -> Optional[str]:
   token = request.cookies.get(SESSION_COOKIE)
   if not token:
     return None
-  session = _sessions.get(token)
-  if not session:
+  try:
+    with get_db() as conn:
+      row = conn.execute(
+        "SELECT username, created_at FROM sessions "
+        "WHERE token = ?", (token,)
+      ).fetchone()
+    if not row:
+      return None
+    if time.time() - row["created_at"] > SESSION_MAX_AGE:
+      with get_db() as conn:
+        conn.execute(
+          "DELETE FROM sessions WHERE token = ?", (token,)
+        )
+      return None
+    return row["username"]
+  except Exception:
     return None
-  if time.time() - session["created"] > SESSION_MAX_AGE:
-    _sessions.pop(token, None)
-    return None
-  return session["user"]
 
 
 class LoginRequest(BaseModel):
@@ -64,7 +75,12 @@ async def login(body: LoginRequest, response: Response):
     raise HTTPException(status_code=401, detail="Invalid credentials")
 
   token = secrets.token_hex(32)
-  _sessions[token] = {"user": body.username, "created": time.time()}
+  with get_db() as conn:
+    conn.execute(
+      "INSERT INTO sessions (token, username, created_at) "
+      "VALUES (?, ?, ?)",
+      (token, body.username, time.time()),
+    )
   response.set_cookie(
     key=SESSION_COOKIE,
     value=token,
@@ -80,7 +96,13 @@ async def logout(request: Request, response: Response):
   """Clear the session cookie and invalidate the token."""
   token = request.cookies.get(SESSION_COOKIE)
   if token:
-    _sessions.pop(token, None)
+    try:
+      with get_db() as conn:
+        conn.execute(
+          "DELETE FROM sessions WHERE token = ?", (token,)
+        )
+    except Exception:
+      pass
   response.delete_cookie(SESSION_COOKIE)
   return {"status": "ok"}
 

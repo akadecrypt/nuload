@@ -22,6 +22,7 @@ from agent.config import WorkloadConfig
 from agent import s3_ops
 
 logger = logging.getLogger("nuload.engine")
+wlog = logging.getLogger("nuload.worker")
 
 _STORAGE_FULL_RETRY_SECS = 120
 _CONN_ERRORS_BEFORE_REFRESH = 10
@@ -133,12 +134,18 @@ class WorkloadEngine:
       return 0.0
     return time.time() - self._start_time
 
-  def _create_s3_client(self):
-    """Create a boto3 S3 client from the config credentials."""
+  def _create_s3_client(self, endpoint_url: str = ""):
+    """Create a boto3 S3 client.
+
+    Args:
+      endpoint_url: Override endpoint. Falls back to
+        config.credentials.endpoint_url if empty.
+    """
     creds = self.config.credentials
+    url = endpoint_url or creds.endpoint_url
     return boto3.client(
       "s3",
-      endpoint_url=creds.endpoint_url,
+      endpoint_url=url,
       aws_access_key_id=creds.access_key,
       aws_secret_access_key=creds.secret_key,
       region_name=creds.region,
@@ -151,6 +158,17 @@ class WorkloadEngine:
         max_pool_connections=self.config.concurrency + 5,
       ),
     )
+
+  def _endpoint_for_worker(self, worker_id: int) -> str:
+    """Pick an endpoint for a worker via round-robin.
+
+    Returns empty string if no endpoints list configured (falls
+    back to the single credentials.endpoint_url).
+    """
+    eps = self.config.endpoints
+    if not eps:
+      return ""
+    return eps[worker_id % len(eps)]
 
   def _is_fatal_s3_error(self, err) -> str:
     """Return a reason string if err is a non-recoverable S3 error."""
@@ -177,25 +195,43 @@ class WorkloadEngine:
     return type(err).__name__
 
   def _try_create_bucket(self, client, bucket: str) -> bool:
-    """Attempt to create a bucket, returning True if usable.
+    """Attempt to create a bucket with backoff on rate-limiting.
 
     Treats BucketAlreadyOwnedByYou as success (bucket is ours).
+    Retries with exponential backoff on ServiceUnavailable/SlowDown.
     Raises RuntimeError on fatal auth/connection errors.
     """
-    try:
-      client.create_bucket(Bucket=bucket)
-      return True
-    except Exception as err:
-      code = ""
-      if hasattr(err, "response"):
-        code = err.response.get("Error", {}).get("Code", "")
-      if code == "BucketAlreadyOwnedByYou":
+    max_attempts = 4
+    for attempt in range(max_attempts):
+      try:
+        client.create_bucket(Bucket=bucket)
         return True
-      fatal = self._is_fatal_s3_error(err)
-      if fatal:
-        raise RuntimeError(fatal) from err
-      logger.warning(f"Bucket create {bucket}: {code}: {err}")
-      return False
+      except Exception as err:
+        code = ""
+        if hasattr(err, "response"):
+          code = err.response.get("Error", {}).get("Code", "")
+        if code == "BucketAlreadyOwnedByYou":
+          return True
+        fatal = self._is_fatal_s3_error(err)
+        if fatal:
+          raise RuntimeError(fatal) from err
+        if code in ("ServiceUnavailable", "SlowDown",
+                     "RequestLimitExceeded"):
+          if attempt < max_attempts - 1:
+            backoff = (2 ** attempt) + random.uniform(0.5, 2.0)
+            logger.debug(
+              f"Bucket create {bucket}: {code}, "
+              f"backoff {backoff:.1f}s "
+              f"(attempt {attempt + 1}/{max_attempts})"
+            )
+            if self._stop_event.wait(backoff):
+              return False
+            continue
+        logger.warning(
+          f"Bucket create {bucket}: {code}: {err}"
+        )
+        return False
+    return False
 
   def _ensure_buckets(self, client, discover_only=False):
     """Create workload buckets if they don't exist.
@@ -246,8 +282,10 @@ class WorkloadEngine:
 
       if self._try_create_bucket(client, bucket):
         self._buckets.append(bucket)
+        time.sleep(random.uniform(0.05, 0.2))
       else:
         failed_count += 1
+        time.sleep(random.uniform(0.2, 0.5))
 
     logger.info(
       f"Bucket init: {len(self._buckets)} ok, "
@@ -437,7 +475,7 @@ class WorkloadEngine:
       return ""
 
     if not self._pick_bucket():
-      logger.warning("No buckets available, skipping operation")
+      wlog.warning("No buckets available, skipping operation")
       return ""
 
     start = time.monotonic()
@@ -531,10 +569,10 @@ class WorkloadEngine:
       elapsed_ms = (time.monotonic() - start) * 1000
       error_code = self._extract_error_code(err)
 
-      logger.warning(
-        f"Op FAILED: {op_name} on {bucket}/{key} "
-        f"({elapsed_ms:.0f}ms) - {error_code}: "
-        f"{str(err)[:200]}"
+      wlog.warning(
+        f"Op FAILED: {op_name} bucket={bucket} key={key} "
+        f"time={elapsed_ms:.0f}ms code={error_code} "
+        f"err={str(err)[:200]}"
       )
 
       self._record_error(
@@ -553,7 +591,7 @@ class WorkloadEngine:
 
     if self._storage_full_until > 0:
       self._storage_full_until = 0.0
-      logger.info("StorageFull cleared: put_object succeeded")
+      wlog.info("StorageFull cleared: put_object succeeded")
 
     return ""
 
@@ -562,7 +600,7 @@ class WorkloadEngine:
     if self._storage_full_until <= 0:
       return False
     if time.monotonic() >= self._storage_full_until:
-      logger.info(
+      wlog.info(
         "StorageFull retry window reached, "
         "allowing put_object"
       )
@@ -579,7 +617,7 @@ class WorkloadEngine:
       self._storage_full_until = (
         time.monotonic() + _STORAGE_FULL_RETRY_SECS
       )
-      logger.warning(
+      wlog.warning(
         f"StorageFull detected, suppressing put_object "
         f"for {_STORAGE_FULL_RETRY_SECS}s"
       )
@@ -593,7 +631,7 @@ class WorkloadEngine:
         try:
           self._rebuild_bucket(client, bucket)
         except Exception as rebuild_err:
-          logger.warning(
+          wlog.warning(
             f"Bucket rebuild failed for {bucket}: "
             f"{rebuild_err}"
           )
@@ -611,10 +649,13 @@ class WorkloadEngine:
       if delay > 0 and not self._stop_event.wait(delay):
         pass
 
-    client = self._create_s3_client()
+    ep = self._endpoint_for_worker(worker_id)
+    ep_display = ep or self.config.credentials.endpoint_url
+    client = self._create_s3_client(endpoint_url=ep)
     think_secs = self.config.think_time_ms / 1000.0
-    logger.info(
-      f"Worker {worker_id}/{self.config.concurrency} started"
+    wlog.info(
+      f"Worker {worker_id}/{self.config.concurrency} STARTED "
+      f"run_id={self.config.run_id} endpoint={ep_display}"
     )
     op_count = 0
     consecutive_errors = 0
@@ -636,14 +677,15 @@ class WorkloadEngine:
         if error_code and "Connection" in error_code:
           conn_errors += 1
           if conn_errors >= _CONN_ERRORS_BEFORE_REFRESH:
-            logger.info(
+            wlog.info(
               f"Worker {worker_id}: {conn_errors} "
-              f"connection errors, refreshing S3 client"
+              f"connection errors on {ep_display}, "
+              f"refreshing S3 client"
             )
             try:
-              client = self._create_s3_client()
+              client = self._create_s3_client(endpoint_url=ep)
             except Exception as client_err:
-              logger.error(
+              wlog.error(
                 f"Worker {worker_id} client refresh "
                 f"failed: {client_err}"
               )
@@ -655,21 +697,22 @@ class WorkloadEngine:
           self._stop_event.wait(think_secs)
       except Exception as err:
         consecutive_errors += 1
-        logger.error(
+        wlog.error(
           f"Worker {worker_id} iteration error "
-          f"(#{consecutive_errors}): "
+          f"(#{consecutive_errors}) endpoint={ep_display}: "
           f"{type(err).__name__}: {err}\n"
           f"{traceback.format_exc()}"
         )
         if consecutive_errors >= self._MAX_CONSECUTIVE_ERRORS:
-          logger.warning(
+          wlog.warning(
             f"Worker {worker_id}: {consecutive_errors} "
-            f"consecutive errors, recreating S3 client"
+            f"consecutive errors on {ep_display}, "
+            f"recreating S3 client"
           )
           try:
-            client = self._create_s3_client()
+            client = self._create_s3_client(endpoint_url=ep)
           except Exception as client_err:
-            logger.error(
+            wlog.error(
               f"Worker {worker_id} client recreation "
               f"failed: {client_err}"
             )
@@ -679,8 +722,9 @@ class WorkloadEngine:
           30.0,
         )
         self._stop_event.wait(backoff)
-    logger.info(
-      f"Worker {worker_id} stopped after {op_count} ops"
+    wlog.info(
+      f"Worker {worker_id} STOPPED after {op_count} ops "
+      f"run_id={self.config.run_id} endpoint={ep_display}"
     )
 
   def _report_loop(self):
@@ -822,20 +866,42 @@ class WorkloadEngine:
     )
     init_thread.start()
 
+    ep_count = len(self.config.endpoints) or 1
+    ep_list = ", ".join(
+      self.config.endpoints[:5],
+    ) if self.config.endpoints else self.config.credentials.endpoint_url
+    if ep_count > 5:
+      ep_list += f" ... (+{ep_count - 5} more)"
     logger.info(
-      f"Engine INITIALIZING: run_id={self.config.run_id}, "
-      f"endpoint={self.config.credentials.endpoint_url}, "
-      f"concurrency={self.config.concurrency}, "
-      f"duration={self.config.duration_secs}s"
+      f"Engine INITIALIZING: run_id={self.config.run_id} | "
+      f"endpoints=[{ep_list}] ({ep_count} total) | "
+      f"concurrency={self.config.concurrency} | "
+      f"duration={self.config.duration_secs}s | "
+      f"buckets={self.config.num_buckets} | "
+      f"obj_size={self.config.object_min_bytes}-"
+      f"{self.config.object_max_bytes}B | "
+      f"agent_host={self.config.agent_host}"
     )
 
   def _init_and_run(self):
     """Background init: create buckets, seed objects, launch workers.
 
     If any step fails fatally, the engine transitions to 'failed'.
+    Staggers startup across agents to avoid thundering herd on the
+    S3 endpoint during bucket creation.
     """
     max_bucket_retries = 10
     bucket_retry_delay = 5
+
+    jitter = random.uniform(0, 5.0)
+    logger.info(
+      f"Init jitter: waiting {jitter:.1f}s before "
+      f"bucket creation"
+    )
+    if self._stop_event.wait(jitter):
+      self._state = "idle"
+      return
+
     try:
       client = self._create_s3_client()
       self._ensure_buckets(client)
@@ -846,10 +912,11 @@ class WorkloadEngine:
           break
         attempt += 1
         wait_secs = min(bucket_retry_delay * attempt, 30)
+        discover = attempt % 2 == 1
         logger.warning(
           f"No buckets available yet (attempt {attempt}/"
           f"{max_bucket_retries}), retrying in {wait_secs}s "
-          f"-- another agent may still be creating them"
+          f"(mode={'discover' if discover else 'create'})"
         )
         self._stop_event.wait(wait_secs)
         if self._stop_event.is_set():
@@ -858,7 +925,7 @@ class WorkloadEngine:
           client = self._create_s3_client()
         except Exception:
           pass
-        self._ensure_buckets(client, discover_only=True)
+        self._ensure_buckets(client, discover_only=discover)
 
       if not self._buckets:
         raise RuntimeError(
@@ -929,15 +996,17 @@ class WorkloadEngine:
     )
     monitor.start()
 
+    ep_count = len(self.config.endpoints) or 1
     logger.info(
-      f"Engine STARTED: run_id={self.config.run_id}, "
-      f"workers={self.config.concurrency}, "
-      f"duration={self.config.duration_secs}s, "
-      f"buckets={len(self._buckets)}, "
-      f"endpoint={self.config.credentials.endpoint_url}, "
+      f"Engine RUNNING: run_id={self.config.run_id} | "
+      f"workers={self.config.concurrency} | "
+      f"duration={self.config.duration_secs}s | "
+      f"buckets={len(self._buckets)} | "
+      f"endpoints={ep_count} | "
       f"obj_size={self.config.object_min_bytes}-"
-      f"{self.config.object_max_bytes}B, "
-      f"ops=[{', '.join(self._op_names)}]"
+      f"{self.config.object_max_bytes}B | "
+      f"ops=[{', '.join(self._op_names)}] | "
+      f"agent_host={self.config.agent_host}"
     )
 
   def _wait_for_completion(self, futures):
@@ -963,8 +1032,8 @@ class WorkloadEngine:
         if exc is None:
           done_workers.append(wid)
           continue
-        logger.error(
-          f"Worker {wid} crashed unexpectedly: "
+        wlog.error(
+          f"Worker {wid} CRASHED: "
           f"{type(exc).__name__}: {exc}"
         )
         if total_restarts < self._MAX_WORKER_RESTARTS:
@@ -972,8 +1041,8 @@ class WorkloadEngine:
           restart_counts[wid] = (
             restart_counts.get(wid, 0) + 1
           )
-          logger.info(
-            f"Restarting worker {wid} "
+          wlog.info(
+            f"Worker {wid} RESTARTING "
             f"(attempt {restart_counts[wid]}, "
             f"total restarts {total_restarts})"
           )
@@ -981,7 +1050,7 @@ class WorkloadEngine:
             self._worker_loop, wid,
           )
         else:
-          logger.error(
+          wlog.error(
             f"Worker {wid} NOT restarted: "
             f"max restarts ({self._MAX_WORKER_RESTARTS}) "
             f"reached"

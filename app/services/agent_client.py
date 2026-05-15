@@ -21,6 +21,9 @@ DEFAULT_SSH_USER = os.environ.get("NULOAD_SSH_USER", "nutanix")
 DEFAULT_SSH_PASSWORD = os.environ.get(
   "NULOAD_SSH_PASSWORD", "nutanix/4u",
 )
+AGENT_LOG_DIR = "logs"
+AGENT_LOG_FILE = f"{AGENT_LOG_DIR}/agent.log"
+AGENT_INSTALL_LOG = f"{AGENT_LOG_DIR}/install.log"
 
 _http: Optional[httpx.AsyncClient] = None
 
@@ -237,12 +240,16 @@ async def start_agent_workload(
     raise RuntimeError(f"Agent start failed: {msg}") from err
 
 
-async def stop_agent_workload(host: str, port: int) -> dict:
+async def stop_agent_workload(
+  host: str, port: int,
+  run_id: Optional[int] = None,
+) -> dict:
   """Tell an agent to stop its current workload.
 
   Args:
     host: Agent host IP.
     port: Agent port.
+    run_id: Specific run to stop. Omit to stop all engines.
 
   Returns:
     Response dict.
@@ -250,11 +257,14 @@ async def stop_agent_workload(host: str, port: int) -> dict:
   Raises:
     RuntimeError: If the agent rejects the request.
   """
-  logger.info(f"Sending stop to {host}:{port}")
+  suffix = f" (run_id={run_id})" if run_id else ""
+  logger.info(f"Sending stop to {host}:{port}{suffix}")
   try:
     client = _get_http()
+    url = _agent_url(host, port, "/stop")
+    params = {"run_id": run_id} if run_id is not None else {}
     resp = await client.post(
-      _agent_url(host, port, "/stop"),
+      url, params=params,
       timeout=httpx.Timeout(DEFAULT_TIMEOUT),
     )
     if resp.status_code not in (200, 400):
@@ -346,18 +356,20 @@ def _deploy_agent_sync(
 
     base_dir = f"/home/{ssh_user}/nuload-agent"
     pkg_dir = f"{base_dir}/agent"
-    for d in (base_dir, pkg_dir):
+    log_dir = f"{base_dir}/{AGENT_LOG_DIR}"
+    for d in (base_dir, pkg_dir, log_dir):
       try:
         sftp.mkdir(d)
       except IOError:
         pass
 
+    root_level_files = {"requirements.txt", "svc.sh"}
     for filename in os.listdir(agent_source_dir):
       local_path = os.path.join(agent_source_dir, filename)
       if os.path.isfile(local_path):
         remote_path = (
           f"{base_dir}/{filename}"
-          if filename == "requirements.txt"
+          if filename in root_level_files
           else f"{pkg_dir}/{filename}"
         )
         sftp.put(local_path, remote_path)
@@ -378,7 +390,7 @@ def _deploy_agent_sync(
       f"cd {base_dir} && "
       f"python3 -m pip install --user "
       f"-r requirements.txt "
-      f"> /tmp/nuload-agent-install.log 2>&1"
+      f"> {base_dir}/{AGENT_INSTALL_LOG} 2>&1"
     )
     exit_code = _ssh_exec_wait(client, install_cmd, timeout=180)
     if exit_code != 0:
@@ -392,7 +404,7 @@ def _deploy_agent_sync(
       f"cd {base_dir} && "
       f"nohup python3 -m uvicorn agent.main:app "
       f"--host 0.0.0.0 --port {port} "
-      f"> /tmp/nuload-agent.log 2>&1 &"
+      f"> {base_dir}/{AGENT_LOG_FILE} 2>&1 &"
     )
     client.exec_command(start_cmd)
     logger.info(f"Agent deployed to {host}:{port}")
@@ -481,12 +493,18 @@ def _update_agent_sync(
 
     base_dir = f"/home/{user}/nuload-agent"
     pkg_dir = f"{base_dir}/agent"
+    log_dir = f"{base_dir}/{AGENT_LOG_DIR}"
+    try:
+      sftp.mkdir(log_dir)
+    except IOError:
+      pass
 
+    root_level_files = {"requirements.txt", "svc.sh"}
     for filename in os.listdir(agent_source_dir):
       local_path = os.path.join(agent_source_dir, filename)
       if not os.path.isfile(local_path):
         continue
-      if filename == "requirements.txt":
+      if filename in root_level_files:
         remote_path = f"{base_dir}/{filename}"
       else:
         remote_path = f"{pkg_dir}/{filename}"
@@ -504,10 +522,11 @@ def _update_agent_sync(
     _ssh_exec_wait(client, kill_cmd, timeout=10)
 
     start_cmd = (
+      f"mkdir -p {base_dir}/{AGENT_LOG_DIR} && "
       f"cd {base_dir} && "
       f"nohup python3 -m uvicorn agent.main:app "
       f"--host 0.0.0.0 --port {port} "
-      f"> /tmp/nuload-agent.log 2>&1 & "
+      f"> {base_dir}/{AGENT_LOG_FILE} 2>&1 & "
       f"sleep 1 && echo OK"
     )
     _ssh_exec_wait(client, start_cmd, timeout=15)

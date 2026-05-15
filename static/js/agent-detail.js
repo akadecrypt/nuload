@@ -1,4 +1,4 @@
-import { api, toast } from './api.js';
+import { api, toast, invalidateCache, utcToLocal } from './api.js';
 
 function fmtDuration(secs) {
   if (!secs || secs <= 0) return '0s';
@@ -18,7 +18,7 @@ function fmtNumber(n) {
 
 function fmtTime(iso) {
   if (!iso) return 'N/A';
-  return new Date(iso).toLocaleString();
+  return utcToLocal(iso) || new Date(iso).toLocaleString();
 }
 
 function buildHeader(agent) {
@@ -254,7 +254,7 @@ function buildRunHistory(runs) {
       <td class="text-right">${fmtNumber(totalOps)}</td>
       <td class="text-right">${opsPerSec}</td>
       <td class="text-right" style="color:${totalErrors > 0 ? 'var(--red)' : 'var(--text-muted)'}">${fmtNumber(totalErrors)}</td>
-      <td class="text-right text-muted">${r.started_at ? r.started_at.replace('T', ' ').slice(0, 19) : '—'}</td>
+      <td class="text-right text-muted">${r.started_at ? utcToLocal(r.started_at) : '—'}</td>
     </tr>`;
   });
 
@@ -352,6 +352,123 @@ function buildSystemResources(sysInfo) {
   </div>`;
 }
 
+function buildServiceControls(agent) {
+  const isOnline = agent.status === 'online';
+  return `<div class="rd-section">
+    <h3 class="rd-section-title">Service Controls
+      <span style="float:right;font-size:12px;text-transform:none;letter-spacing:0">
+        <span class="badge badge-${agent.status}" style="font-size:11px;padding:2px 10px">${agent.status}</span>
+      </span>
+    </h3>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <button class="btn btn-xs btn-success" id="ad-svc-start"
+        ${isOnline ? 'disabled title="Already running"' : ''}
+        style="min-width:80px">
+        <svg viewBox="0 0 16 16" width="12" height="12" style="margin-right:4px"><polygon points="4,2 14,8 4,14" fill="currentColor"/></svg>
+        Start
+      </button>
+      <button class="btn btn-xs btn-danger" id="ad-svc-stop"
+        ${!isOnline ? 'disabled title="Not running"' : ''}
+        style="min-width:80px">
+        <svg viewBox="0 0 16 16" width="12" height="12" style="margin-right:4px"><rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor"/></svg>
+        Stop
+      </button>
+      <button class="btn btn-xs btn-primary" id="ad-svc-restart"
+        style="min-width:80px">
+        <svg viewBox="0 0 16 16" width="12" height="12" style="margin-right:4px"><path d="M13.65 2.35A7 7 0 1 0 15 8h-2a5 5 0 1 1-1-3.35L10 7h6V1z" fill="currentColor"/></svg>
+        Restart
+      </button>
+      <button class="btn btn-xs btn-ghost" id="ad-svc-status"
+        style="min-width:80px">
+        <svg viewBox="0 0 16 16" width="12" height="12" style="margin-right:4px"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 4v4l3 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        Check Status
+      </button>
+      <span id="ad-svc-output" class="text-xs font-mono" style="color:var(--text-muted);margin-left:8px"></span>
+    </div>
+  </div>`;
+}
+
+function buildWorkerDetails(workload) {
+  if (!workload?.reachable) {
+    return '';
+  }
+
+  const state = workload?.state || 'idle';
+  if (state === 'idle') {
+    return '';
+  }
+
+  const bucketsActive = workload?.buckets_active || 0;
+  const knownKeys = workload?.known_keys || 0;
+  const storageFull = workload?.storage_full || false;
+  const putsSuppressed = workload?.puts_suppressed || 0;
+  const bytesWritten = workload?.bytes_written || 0;
+  const bytesRead = workload?.bytes_read || 0;
+  const initError = workload?.init_error || null;
+  const elapsed = workload?.elapsed_secs || 0;
+
+  const writeRate = elapsed > 0
+    ? fmtBytes(bytesWritten / elapsed) + '/s' : '0 B/s';
+  const readRate = elapsed > 0
+    ? fmtBytes(bytesRead / elapsed) + '/s' : '0 B/s';
+
+  let totalOps = 0, totalPass = 0, totalFail = 0;
+  if (workload?.operations) {
+    Object.values(workload.operations).forEach(o => {
+      totalOps += o.total || 0;
+      totalPass += o.pass || 0;
+      totalFail += o.fail || 0;
+    });
+  }
+  const failRate = totalOps > 0
+    ? ((totalFail / totalOps) * 100).toFixed(2) : '0.00';
+
+  return `<div class="rd-section">
+    <h3 class="rd-section-title">Engine Details
+      <span style="float:right;font-size:12px;color:${state === 'running' ? 'var(--green)' : 'var(--orange)'};text-transform:none;letter-spacing:0">
+        ${state.toUpperCase()}${workload?.run_id ? ` · Run #${workload.run_id}` : ''}
+      </span>
+    </h3>
+    ${initError ? `<div style="background:rgba(239,68,68,.1);border:1px solid var(--red);border-radius:6px;padding:10px 14px;margin-bottom:14px;font-size:12px;color:var(--red)">
+      <strong>Init Error:</strong> ${initError}
+    </div>` : ''}
+    <div class="stat-row rd-stat-row">
+      <div class="stat-tile">
+        <div class="stat-label">Buckets</div>
+        <div class="stat-value accent">${bucketsActive}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Write Rate</div>
+        <div class="stat-value accent">${writeRate}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Read Rate</div>
+        <div class="stat-value accent">${readRate}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Data Written</div>
+        <div class="stat-value accent">${fmtBytes(bytesWritten)}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Data Read</div>
+        <div class="stat-value accent">${fmtBytes(bytesRead)}</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Fail Rate</div>
+        <div class="stat-value ${parseFloat(failRate) > 1 ? 'red' : 'green'}">${failRate}%</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-label">Storage Full</div>
+        <div class="stat-value ${storageFull ? 'red' : 'green'}">${storageFull ? 'YES' : 'No'}</div>
+      </div>
+      ${putsSuppressed > 0 ? `<div class="stat-tile">
+        <div class="stat-label">Puts Suppressed</div>
+        <div class="stat-value red">${fmtNumber(putsSuppressed)}</div>
+      </div>` : ''}
+    </div>
+  </div>`;
+}
+
 function buildAgentMeta(agent) {
   return `<div class="rd-section">
     <h3 class="rd-section-title">Agent Configuration</h3>
@@ -404,7 +521,9 @@ function paintDetail(container, agent, workload, runs, sysInfo) {
     <div class="rd-page">
       ${buildHeader(agent)}
       ${buildInfoTiles(agent, workload)}
+      ${buildServiceControls(agent)}
       ${buildSystemResources(sysInfo)}
+      ${buildWorkerDetails(workload)}
       ${buildLiveWorkload(workload)}
       ${buildRunHistory(runs)}
       ${buildAgentMeta(agent)}
@@ -439,6 +558,40 @@ function paintDetail(container, agent, workload, runs, sysInfo) {
       paintDetail(container, data.agent, data.workload, data.runs, data.sysInfo);
     } catch (err) { toast(err.message, 'error'); btn.disabled = false; btn.textContent = 'Ping'; }
   });
+  ['start', 'stop', 'restart', 'status'].forEach(action => {
+    const btn = container.querySelector(`#ad-svc-${action}`);
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      const outputEl = container.querySelector('#ad-svc-output');
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = action === 'status' ? 'Checking...'
+        : `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
+      if (outputEl) outputEl.textContent = '';
+      try {
+        const result = await api.agents.service(agent.id, action);
+        const msg = result.output || (result.success ? 'OK' : 'Failed');
+        if (outputEl) outputEl.textContent = msg;
+        toast(
+          `${action}: ${msg}`,
+          result.success ? 'success' : 'error',
+        );
+        if (action !== 'status') {
+          invalidateCache('/api/agents');
+          await new Promise(r => setTimeout(r, 1000));
+          const data = await fetchAgentData(agent.id);
+          paintDetail(container, data.agent, data.workload, data.runs, data.sysInfo);
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+        if (outputEl) outputEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  });
+
   container.querySelector('#ad-update-code')?.addEventListener('click', async () => {
     const btn = container.querySelector('#ad-update-code');
     btn.disabled = true;

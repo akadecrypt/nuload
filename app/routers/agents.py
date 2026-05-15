@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -14,6 +15,10 @@ from pydantic import BaseModel
 from app.db import get_db
 from app.models import AgentCreate, AgentDeploy, AgentOut, AgentUpdate
 from app.services.agent_client import (
+  AGENT_LOG_DIR,
+  AGENT_LOG_FILE,
+  DEFAULT_SSH_PASSWORD,
+  DEFAULT_SSH_USER,
   deploy_agent_via_ssh,
   get_agent_status,
   get_agent_system,
@@ -21,6 +26,7 @@ from app.services.agent_client import (
   ping_agent,
   update_agent_code,
 )
+from app.services.agent_watchdog import get_watchdog_status
 
 logger = logging.getLogger("nuload.agents")
 
@@ -662,3 +668,171 @@ async def save_agent_file(filename: str, body: FileSaveBody):
     "size": stat.st_size,
     "saved": True,
   }
+
+
+def _ssh_service_action(
+  host: str, port: int, action: str,
+) -> dict:
+  """Execute a service action on a remote agent via SSH.
+
+  Args:
+    host: Agent host IP.
+    port: Agent port.
+    action: One of 'start', 'stop', 'restart', 'status'.
+
+  Returns:
+    Dict with 'success', 'output', and optional 'error'.
+  """
+  import paramiko
+
+  result = {
+    "success": False,
+    "action": action,
+    "host": host,
+    "port": port,
+    "output": "",
+    "error": None,
+  }
+
+  client = paramiko.SSHClient()
+  client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+  try:
+    client.connect(
+      hostname=host,
+      username=DEFAULT_SSH_USER,
+      password=DEFAULT_SSH_PASSWORD,
+      timeout=15,
+    )
+
+    base_dir = f"/home/{DEFAULT_SSH_USER}/nuload-agent"
+    svc_check = f"test -f {base_dir}/svc.sh && echo EXISTS"
+    _, stdout, _ = client.exec_command(svc_check, timeout=10)
+    has_svc = "EXISTS" in stdout.read().decode()
+
+    if has_svc:
+      cmd = f"cd {base_dir} && bash svc.sh {action}"
+    elif action == "status":
+      cmd = (
+        f"pgrep -f 'uvicorn agent.main.*{port}' > /dev/null "
+        f"&& echo '[agent] running on :{port}' "
+        f"|| echo '[agent] stopped'"
+      )
+    elif action == "stop":
+      cmd = (
+        f"pkill -f 'uvicorn agent.main' 2>/dev/null; "
+        f"sleep 1; echo '[agent] stopped'"
+      )
+    elif action in ("start", "restart"):
+      cmd = (
+        f"pkill -f 'uvicorn agent.main' 2>/dev/null; "
+        f"sleep 2; "
+        f"mkdir -p {base_dir}/{AGENT_LOG_DIR} && "
+        f"cd {base_dir} && "
+        f"nohup python3 -m uvicorn agent.main:app "
+        f"--host 0.0.0.0 --port {port} "
+        f"> {base_dir}/{AGENT_LOG_FILE} 2>&1 & "
+        f"sleep 2; "
+        f"pgrep -f 'uvicorn agent.main.*{port}' > /dev/null "
+        f"&& echo '[agent] started on :{port}' "
+        f"|| echo '[agent] FAILED to start'"
+      )
+    else:
+      result["error"] = f"Unknown action: {action}"
+      return result
+
+    _, stdout, stderr = client.exec_command(cmd, timeout=30)
+    exit_code = stdout.channel.recv_exit_status()
+    output = stdout.read().decode().strip()
+    err_output = stderr.read().decode().strip()
+
+    result["output"] = output
+    result["success"] = exit_code == 0
+
+    if exit_code != 0 and err_output:
+      result["error"] = err_output
+
+    logger.info(
+      f"Service {action} on {host}:{port}: "
+      f"exit={exit_code}, output={output}"
+    )
+
+  except Exception as err:
+    result["error"] = f"{type(err).__name__}: {err}"
+    logger.error(
+      f"Service {action} failed on {host}:{port}: "
+      f"{result['error']}"
+    )
+  finally:
+    client.close()
+
+  return result
+
+
+@router.post("/{agent_id}/service/{action}")
+async def agent_service_control(agent_id: int, action: str):
+  """Start, stop, restart, or check status of the agent process.
+
+  Args:
+    agent_id: ID of the agent.
+    action: One of 'start', 'stop', 'restart', 'status'.
+
+  Returns:
+    Dict with action result and updated agent status.
+  """
+  if action not in ("start", "stop", "restart", "status"):
+    raise HTTPException(
+      status_code=400,
+      detail=(
+        f"Invalid action '{action}'. "
+        f"Use: start, stop, restart, status"
+      ),
+    )
+
+  with get_db() as conn:
+    row = conn.execute(
+      "SELECT * FROM agents WHERE id = ?", (agent_id,)
+    ).fetchone()
+  if not row:
+    raise HTTPException(status_code=404, detail="Agent not found")
+
+  loop = asyncio.get_running_loop()
+  result = await loop.run_in_executor(
+    None,
+    _ssh_service_action,
+    row["host"], row["port"], action,
+  )
+
+  if action in ("start", "restart") and result["success"]:
+    await asyncio.sleep(3)
+    is_online = await ping_agent(row["host"], row["port"])
+    now = datetime.now(timezone.utc).isoformat()
+    new_status = "online" if is_online else "offline"
+    with get_db() as conn:
+      conn.execute(
+        "UPDATE agents SET status=?, last_seen=? WHERE id=?",
+        (
+          new_status,
+          now if is_online else row["last_seen"],
+          agent_id,
+        ),
+      )
+    result["agent_status"] = new_status
+  elif action == "stop" and result["success"]:
+    with get_db() as conn:
+      conn.execute(
+        "UPDATE agents SET status='offline' WHERE id=?",
+        (agent_id,),
+      )
+    result["agent_status"] = "offline"
+  elif action == "status":
+    is_online = await ping_agent(row["host"], row["port"])
+    result["agent_status"] = "online" if is_online else "offline"
+
+  return result
+
+
+@router.get("/watchdog/status")
+async def watchdog_status():
+  """Return the current watchdog state for all tracked agents."""
+  return get_watchdog_status()

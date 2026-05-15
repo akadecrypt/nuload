@@ -10,10 +10,14 @@ from fastapi.responses import PlainTextResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.config import (
+  CLUSTER_HEALTH_INTERVAL_SECS,
   CLUSTER_MONITOR_INTERVAL_SECS,
   METRICS_COLLECT_INTERVAL_SECS,
 )
-from app.services.cluster_monitor import monitor_all_active_runs
+from app.services.cluster_monitor import (
+  auto_health_active_clusters,
+  monitor_all_active_runs,
+)
 from app.services.metrics_collector import collect_all_active_runs
 
 router = APIRouter()
@@ -37,15 +41,35 @@ def _get_prom_client() -> httpx.AsyncClient:
   return _prom_client
 
 
+_health_thread_running = False
+_health_lock = threading.Lock()
+
+
+def _run_health_in_thread():
+  """Run auto_health_active_clusters in an isolated thread so it
+  doesn't block the main collector loop."""
+  global _health_thread_running
+  try:
+    auto_health_active_clusters()
+  except Exception:
+    pass
+  finally:
+    with _health_lock:
+      _health_thread_running = False
+
+
 def _background_collector():
-  """Background thread that periodically collects S3 metrics and
-  cluster health from all active runs."""
+  """Background thread that periodically collects S3 metrics,
+  cluster fatals/crashes, and full cluster health probes."""
+  global _health_thread_running
   metrics_tick = 0
   cluster_tick = 0
+  health_tick = 0
   while True:
     time.sleep(1)
     metrics_tick += 1
     cluster_tick += 1
+    health_tick += 1
 
     if metrics_tick >= METRICS_COLLECT_INTERVAL_SECS:
       metrics_tick = 0
@@ -60,6 +84,17 @@ def _background_collector():
         monitor_all_active_runs()
       except Exception:
         pass
+
+    if health_tick >= CLUSTER_HEALTH_INTERVAL_SECS:
+      health_tick = 0
+      with _health_lock:
+        if _health_thread_running:
+          continue
+        _health_thread_running = True
+      thread = threading.Thread(
+        target=_run_health_in_thread, daemon=True,
+      )
+      thread.start()
 
 
 def _ensure_bg_thread():

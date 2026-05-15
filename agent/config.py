@@ -46,6 +46,7 @@ class WorkloadConfig(BaseModel):
   portal_url: Optional[str] = None
   agent_host: str = ""
   credentials: S3Credentials
+  endpoints: list[str] = Field(default_factory=list)
   bucket_prefix: str = "nuload"
   object_prefix: str = "NuLoadObj_"
   num_buckets: int = Field(default=10, ge=1)

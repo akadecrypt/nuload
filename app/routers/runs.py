@@ -273,11 +273,30 @@ def _row_to_run(
       _bulk_resolve_agents(set(agent_ids)).values()
     )
 
+  cluster_id = None
+  try:
+    cluster_id = row["profile_cluster_id"]
+  except (IndexError, KeyError):
+    pass
+
+  paused_at = None
+  try:
+    paused_at = row["paused_at"]
+  except (IndexError, KeyError):
+    pass
+
+  elapsed_at_pause = 0.0
+  try:
+    elapsed_at_pause = float(row["elapsed_at_pause"] or 0)
+  except (IndexError, KeyError, ValueError, TypeError):
+    pass
+
   return RunOut(
     id=row["id"],
     profile_id=row["profile_id"],
     agent_id=row["agent_id"],
     agent_ids=agent_ids,
+    cluster_id=cluster_id,
     status=row["status"],
     agent_host=agent_host,
     profile_name=profile_name,
@@ -285,6 +304,8 @@ def _row_to_run(
     started_at=row["started_at"],
     stopped_at=row["stopped_at"],
     error_message=row["error_message"],
+    paused_at=paused_at,
+    elapsed_at_pause=elapsed_at_pause,
     last_report=last_report,
     agent_reports=agent_reports,
     agent_details=agent_details,
@@ -295,7 +316,8 @@ def _row_to_run(
 _RUNS_QUERY = """
   SELECT r.*,
          a.host AS agent_host,
-         p.name AS profile_name
+         p.name AS profile_name,
+         p.cluster_id AS profile_cluster_id
   FROM runs r
   LEFT JOIN agents a ON r.agent_id = a.id
   LEFT JOIN test_profiles p ON r.profile_id = p.id
@@ -350,7 +372,18 @@ async def run_counts():
     rows = conn.execute(
       "SELECT status, COUNT(*) as cnt FROM runs GROUP BY status"
     ).fetchall()
+    busy_rows = conn.execute(
+      "SELECT agent_ids FROM runs "
+      "WHERE status IN ('running', 'queued', 'paused') "
+      "AND agent_ids IS NOT NULL"
+    ).fetchall()
   counts = {r["status"]: r["cnt"] for r in rows}
+  busy_ids = set()
+  for row in busy_rows:
+    for tok in (row["agent_ids"] or "").split(","):
+      tok = tok.strip()
+      if tok.isdigit():
+        busy_ids.add(int(tok))
   return {
     "total": sum(counts.values()),
     "running": counts.get("running", 0),
@@ -358,6 +391,8 @@ async def run_counts():
     "stopped": counts.get("stopped", 0),
     "failed": counts.get("failed", 0),
     "queued": counts.get("queued", 0),
+    "paused": counts.get("paused", 0),
+    "busy_agent_ids": sorted(busy_ids),
   }
 
 
@@ -423,10 +458,15 @@ def _build_agent_config(
     secret_key = config.secret_key
     use_ssl = config.use_ssl
 
-  raw_endpoint = endpoints[0] if endpoints else ""
-  if raw_endpoint and "://" not in raw_endpoint:
-    scheme = "https" if use_ssl else "http"
-    raw_endpoint = f"{scheme}://{raw_endpoint}"
+  scheme = "https" if use_ssl else "http"
+  normalized = []
+  for ep in endpoints:
+    if ep and "://" not in ep:
+      normalized.append(f"{scheme}://{ep}")
+    else:
+      normalized.append(ep)
+  raw_endpoint = normalized[0] if normalized else ""
+
   return {
     "run_id": run_id,
     "portal_url": portal_url,
@@ -438,6 +478,7 @@ def _build_agent_config(
       "use_ssl": use_ssl,
       "verify_ssl": False,
     },
+    "endpoints": normalized,
     "bucket_prefix": config.bucket_prefix,
     "object_prefix": config.object_prefix,
     "num_buckets": config.num_buckets,
@@ -539,6 +580,24 @@ async def dispatch_run(
       )
     return
 
+  agent_ips = [
+    f"{r['host']}:{r['port']}" for r in agent_rows
+  ]
+  endpoints = (
+    cluster_cfg.endpoints if cluster_cfg else config.endpoints
+  )
+  ep_count = len(endpoints) if endpoints else 0
+  logger.info(
+    f"Run {run_id} DISPATCHING: "
+    f"profile_id={profile_id} | "
+    f"agents={agent_ips} ({len(agent_rows)} total) | "
+    f"endpoints={ep_count} IPs | "
+    f"cluster_id={cluster_id or 'none'} | "
+    f"duration={int(config.duration_hours * 3600)}s | "
+    f"concurrency={config.concurrency} | "
+    f"buckets={config.num_buckets}"
+  )
+
   async def _start_one(agent_row):
     host = agent_row["host"]
     port = agent_row["port"]
@@ -548,10 +607,14 @@ async def dispatch_run(
     )
     try:
       await start_agent_workload(host, port, agent_config)
+      logger.info(
+        f"Run {run_id}: agent {host}:{port} started OK"
+      )
       return None
     except Exception as error:
       logger.error(
-        f"Failed to start on {host}:{port}: {error}"
+        f"Run {run_id}: agent {host}:{port} FAILED "
+        f"to start: {error}"
       )
       return f"{host}: {error}"
 
@@ -576,7 +639,8 @@ async def dispatch_run(
   else:
     logger.info(
       f"Run {run_id} STARTED: {started_count}/{len(agent_rows)} "
-      f"agents running, profile_id={profile_id}, "
+      f"agents running | profile_id={profile_id} | "
+      f"endpoints={ep_count} | "
       f"duration={int(config.duration_hours * 3600)}s"
     )
     with get_db() as conn:
@@ -639,11 +703,12 @@ async def queue_poller(portal_url: str):
         get_agent_status(r["host"], r["port"])
         for r in agent_rows
       ])
-      busy = any(
-        s and s.get("state") == "running"
+      already_running = any(
+        s and s.get("run_id") == run_id
+        and s.get("state") in ("running", "initializing")
         for s in statuses
       )
-      if busy:
+      if already_running:
         continue
 
       logger.info(
@@ -707,43 +772,19 @@ async def create_run(body: RunCreate, request: Request):
       )
     agent_rows.append(agent_row)
 
-  statuses = await asyncio.gather(*[
-    get_agent_status(r["host"], r["port"])
-    for r in agent_rows
-  ])
-  busy_agents = [
-    f"{r['host']}:{r['port']}"
-    for r, s in zip(agent_rows, statuses)
-    if s and s.get("state") == "running"
-  ]
-
   ids_str = ",".join(str(a) for a in resolved_ids)
 
-  if busy_agents:
-    logger.info(
-      f"Agents busy ({', '.join(busy_agents)}), "
-      f"queuing run for profile {body.profile_id}"
+  with get_db() as conn:
+    cursor = conn.execute(
+      "INSERT INTO runs "
+      "(profile_id, agent_id, agent_ids, status, duration_secs)"
+      " VALUES (?, ?, ?, 'starting', ?)",
+      (body.profile_id, resolved_ids[0], ids_str, duration_secs),
     )
-    with get_db() as conn:
-      cursor = conn.execute(
-        "INSERT INTO runs "
-        "(profile_id, agent_id, agent_ids, status, duration_secs)"
-        " VALUES (?, ?, ?, 'queued', ?)",
-        (body.profile_id, resolved_ids[0], ids_str, duration_secs),
-      )
-      run_id = cursor.lastrowid
-  else:
-    with get_db() as conn:
-      cursor = conn.execute(
-        "INSERT INTO runs "
-        "(profile_id, agent_id, agent_ids, status, duration_secs)"
-        " VALUES (?, ?, ?, 'starting', ?)",
-        (body.profile_id, resolved_ids[0], ids_str, duration_secs),
-      )
-      run_id = cursor.lastrowid
-    await dispatch_run(
-      run_id, body.profile_id, resolved_ids, portal_url,
-    )
+    run_id = cursor.lastrowid
+  await dispatch_run(
+    run_id, body.profile_id, resolved_ids, portal_url,
+  )
 
   with get_db() as conn:
     row = conn.execute(
@@ -774,7 +815,9 @@ async def stop_run(run_id: int):
       ).fetchone()
     return _row_to_run(result)
 
-  if row["status"] not in ("running", "starting", "failed"):
+  if row["status"] not in (
+    "running", "starting", "failed", "paused",
+  ):
     raise HTTPException(
       status_code=400,
       detail=f"Run is '{row['status']}', not stoppable",
@@ -797,7 +840,7 @@ async def stop_run(run_id: int):
 
   async def _stop_one(host, port):
     try:
-      await stop_agent_workload(host, port)
+      await stop_agent_workload(host, port, run_id=run_id)
       logger.info(f"Run {run_id}: stop sent to {host}:{port}")
     except Exception as err:
       logger.warning(
@@ -828,6 +871,392 @@ async def stop_run(run_id: int):
   return _row_to_run(row)
 
 
+def _get_elapsed_from_report(row) -> float:
+  """Extract the max elapsed_secs from a run's last report."""
+  report_src = None
+  try:
+    report_src = row["last_report"]
+  except (IndexError, KeyError):
+    pass
+  if not report_src:
+    return 0.0
+  try:
+    report = json.loads(report_src)
+  except (json.JSONDecodeError, TypeError):
+    return 0.0
+  return float(report.get("elapsed_secs", 0))
+
+
+@router.post("/{run_id}/pause", response_model=RunOut)
+async def pause_run(run_id: int):
+  """Pause a running workload so agents can be updated/restarted.
+
+  Sends stop to all agents, marks the run as 'paused', and records
+  the elapsed time so resume can calculate remaining duration.
+  """
+  with get_db() as conn:
+    row = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  if not row:
+    raise HTTPException(status_code=404, detail="Run not found")
+  if row["status"] not in ("running", "starting"):
+    raise HTTPException(
+      status_code=400,
+      detail=f"Run is '{row['status']}', only running runs can be paused",
+    )
+
+  agent_ids = _get_run_agent_ids(row)
+  logger.info(
+    f"Pausing run {run_id}: sending stop to "
+    f"{len(agent_ids)} agent(s)"
+  )
+  agent_hosts = []
+  for aid in agent_ids:
+    with get_db() as conn:
+      agent_row = conn.execute(
+        "SELECT host, port FROM agents WHERE id = ?",
+        (aid,),
+      ).fetchone()
+    if agent_row:
+      agent_hosts.append((agent_row["host"], agent_row["port"]))
+
+  async def _stop_one(host, port):
+    try:
+      await stop_agent_workload(host, port, run_id=run_id)
+      logger.info(
+        f"Run {run_id}: pause-stop sent to {host}:{port}"
+      )
+    except Exception as err:
+      logger.warning(
+        f"Run {run_id}: pause-stop failed for "
+        f"{host}:{port}: {err}"
+      )
+
+  await asyncio.gather(*[
+    _stop_one(h, p) for h, p in agent_hosts
+  ])
+
+  now = datetime.now(timezone.utc).isoformat()
+  with get_db() as conn:
+    current = conn.execute(
+      "SELECT last_report FROM runs WHERE id = ?",
+      (run_id,),
+    ).fetchone()
+    elapsed = 0.0
+    if current and current["last_report"]:
+      elapsed = _get_elapsed_from_report(current)
+    prior_pause = 0.0
+    try:
+      prior_pause = float(row["elapsed_at_pause"] or 0)
+    except (ValueError, TypeError, KeyError, IndexError):
+      pass
+    total_elapsed = prior_pause + elapsed
+
+    conn.execute(
+      "UPDATE runs SET status='paused', paused_at=?, "
+      "elapsed_at_pause=? WHERE id=?",
+      (now, total_elapsed, run_id),
+    )
+    result = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  logger.info(
+    f"Run {run_id} PAUSED at {now} "
+    f"(elapsed_at_pause={total_elapsed:.1f}s)"
+  )
+  return _row_to_run(result)
+
+
+@router.post("/{run_id}/resume", response_model=RunOut)
+async def resume_run(run_id: int, request: Request):
+  """Resume a paused run by re-dispatching to agents with remaining duration."""
+  with get_db() as conn:
+    row = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  if not row:
+    raise HTTPException(status_code=404, detail="Run not found")
+  if row["status"] != "paused":
+    raise HTTPException(
+      status_code=400,
+      detail=f"Run is '{row['status']}', only paused runs can be resumed",
+    )
+
+  original_duration = row["duration_secs"] or 3600
+  elapsed_at_pause = 0.0
+  try:
+    elapsed_at_pause = float(row["elapsed_at_pause"] or 0)
+  except (ValueError, TypeError, KeyError, IndexError):
+    pass
+  remaining_secs = max(
+    int(original_duration - elapsed_at_pause), 60,
+  )
+
+  agent_ids = _get_run_agent_ids(row)
+  portal_url = str(request.base_url).rstrip("/")
+
+  with get_db() as conn:
+    profile_row = conn.execute(
+      "SELECT config_json, cluster_id FROM test_profiles "
+      "WHERE id = ?",
+      (row["profile_id"],),
+    ).fetchone()
+  if not profile_row:
+    raise HTTPException(
+      status_code=400,
+      detail="Profile no longer exists, cannot resume",
+    )
+
+  config = TestProfileConfig(
+    **json.loads(profile_row["config_json"])
+  )
+  cluster_cfg = None
+  cluster_id = None
+  try:
+    cluster_id = profile_row["cluster_id"]
+  except (IndexError, KeyError):
+    pass
+  if cluster_id:
+    with get_db() as conn:
+      cluster_cfg = _load_cluster_config(conn, cluster_id)
+
+  agent_rows = []
+  for aid in agent_ids:
+    with get_db() as conn:
+      agent_row = conn.execute(
+        "SELECT * FROM agents WHERE id = ?", (aid,),
+      ).fetchone()
+    if agent_row:
+      agent_rows.append(agent_row)
+
+  if not agent_rows:
+    raise HTTPException(
+      status_code=400,
+      detail="No valid agents found for this run",
+    )
+
+  logger.info(
+    f"Resuming run {run_id}: dispatching to "
+    f"{len(agent_rows)} agent(s) with "
+    f"remaining_secs={remaining_secs} "
+    f"(original={original_duration}, "
+    f"elapsed_at_pause={elapsed_at_pause:.1f})"
+  )
+
+  async def _start_one(agent_row):
+    host = agent_row["host"]
+    port = agent_row["port"]
+    agent_config = _build_agent_config(
+      config, run_id, portal_url, host,
+      cluster_cfg=cluster_cfg,
+    )
+    agent_config["duration_secs"] = remaining_secs
+    try:
+      await start_agent_workload(host, port, agent_config)
+      return None
+    except Exception as error:
+      logger.error(
+        f"Resume failed on {host}:{port}: {error}"
+      )
+      return f"{host}: {error}"
+
+  results = await asyncio.gather(*[
+    _start_one(r) for r in agent_rows
+  ])
+  errors = [err for err in results if err is not None]
+
+  now = datetime.now(timezone.utc).isoformat()
+  started_count = len(agent_rows) - len(errors)
+
+  if errors and len(errors) == len(agent_rows):
+    logger.error(
+      f"Run {run_id} resume FAILED: all agents failed: {errors}"
+    )
+    with get_db() as conn:
+      conn.execute(
+        "UPDATE runs SET status='failed', "
+        "error_message=? WHERE id=?",
+        ("; ".join(errors), run_id),
+      )
+  else:
+    logger.info(
+      f"Run {run_id} RESUMED: {started_count}/"
+      f"{len(agent_rows)} agents running"
+    )
+    with get_db() as conn:
+      conn.execute(
+        "UPDATE runs SET status='running', paused_at=NULL "
+        "WHERE id=?",
+        (run_id,),
+      )
+      if errors:
+        conn.execute(
+          "UPDATE runs SET error_message=? WHERE id=?",
+          ("; ".join(errors), run_id),
+        )
+
+  with get_db() as conn:
+    result = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  return _row_to_run(result)
+
+
+@router.post(
+  "/{run_id}/agents/{agent_id}/pause",
+  response_model=RunOut,
+)
+async def pause_agent_in_run(run_id: int, agent_id: int):
+  """Pause a single agent within a running run."""
+  with get_db() as conn:
+    row = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  if not row:
+    raise HTTPException(status_code=404, detail="Run not found")
+  if row["status"] not in ("running", "starting"):
+    raise HTTPException(
+      status_code=400,
+      detail=f"Run is '{row['status']}', not pausable",
+    )
+
+  with get_db() as conn:
+    agent_row = conn.execute(
+      "SELECT host, port FROM agents WHERE id = ?",
+      (agent_id,),
+    ).fetchone()
+  if not agent_row:
+    raise HTTPException(
+      status_code=404, detail="Agent not found",
+    )
+
+  try:
+    await stop_agent_workload(
+      agent_row["host"], agent_row["port"],
+      run_id=run_id,
+    )
+    logger.info(
+      f"Run {run_id}: agent {agent_id} paused "
+      f"({agent_row['host']}:{agent_row['port']})"
+    )
+  except Exception as err:
+    logger.warning(
+      f"Run {run_id}: agent {agent_id} pause failed: {err}"
+    )
+
+  with get_db() as conn:
+    result = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  return _row_to_run(result)
+
+
+@router.post(
+  "/{run_id}/agents/{agent_id}/resume",
+  response_model=RunOut,
+)
+async def resume_agent_in_run(
+  run_id: int, agent_id: int, request: Request,
+):
+  """Resume a single paused agent within a run."""
+  with get_db() as conn:
+    row = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  if not row:
+    raise HTTPException(status_code=404, detail="Run not found")
+  if row["status"] not in ("running", "paused"):
+    raise HTTPException(
+      status_code=400,
+      detail=f"Run is '{row['status']}', not resumable",
+    )
+
+  with get_db() as conn:
+    agent_row = conn.execute(
+      "SELECT * FROM agents WHERE id = ?", (agent_id,),
+    ).fetchone()
+  if not agent_row:
+    raise HTTPException(
+      status_code=404, detail="Agent not found",
+    )
+
+  original_duration = row["duration_secs"] or 3600
+  elapsed_at_pause = 0.0
+  try:
+    elapsed_at_pause = float(row["elapsed_at_pause"] or 0)
+  except (ValueError, TypeError, KeyError, IndexError):
+    pass
+  elapsed_from_report = _get_elapsed_from_report(row)
+  total_elapsed = max(elapsed_at_pause, elapsed_from_report)
+  remaining_secs = max(
+    int(original_duration - total_elapsed), 60,
+  )
+
+  portal_url = str(request.base_url).rstrip("/")
+  with get_db() as conn:
+    profile_row = conn.execute(
+      "SELECT config_json, cluster_id FROM test_profiles "
+      "WHERE id = ?",
+      (row["profile_id"],),
+    ).fetchone()
+  if not profile_row:
+    raise HTTPException(
+      status_code=400,
+      detail="Profile no longer exists",
+    )
+
+  config = TestProfileConfig(
+    **json.loads(profile_row["config_json"])
+  )
+  cluster_cfg = None
+  cluster_id = None
+  try:
+    cluster_id = profile_row["cluster_id"]
+  except (IndexError, KeyError):
+    pass
+  if cluster_id:
+    with get_db() as conn:
+      cluster_cfg = _load_cluster_config(conn, cluster_id)
+
+  host = agent_row["host"]
+  port = agent_row["port"]
+  agent_config = _build_agent_config(
+    config, run_id, portal_url, host,
+    cluster_cfg=cluster_cfg,
+  )
+  agent_config["duration_secs"] = remaining_secs
+
+  try:
+    await start_agent_workload(host, port, agent_config)
+    logger.info(
+      f"Run {run_id}: agent {agent_id} resumed "
+      f"({host}:{port}, remaining={remaining_secs}s)"
+    )
+  except Exception as err:
+    logger.error(
+      f"Run {run_id}: agent {agent_id} resume failed: {err}"
+    )
+    raise HTTPException(
+      status_code=500,
+      detail=f"Agent resume failed: {err}",
+    )
+
+  if row["status"] == "paused":
+    with get_db() as conn:
+      conn.execute(
+        "UPDATE runs SET status='running', paused_at=NULL "
+        "WHERE id=?",
+        (run_id,),
+      )
+
+  with get_db() as conn:
+    result = conn.execute(
+      f"{_RUNS_QUERY} WHERE r.id = ?", (run_id,)
+    ).fetchone()
+  return _row_to_run(result)
+
+
 @router.post("/{run_id}/report")
 async def receive_report(run_id: int, report: RunReport):
   """Receive a metrics report from an agent.
@@ -837,7 +1266,7 @@ async def receive_report(run_id: int, report: RunReport):
   """
   with get_db() as conn:
     row = conn.execute(
-      "SELECT id, status, last_report FROM runs WHERE id = ?",
+      "SELECT id, status, last_report, agent_ids FROM runs WHERE id = ?",
       (run_id,),
     ).fetchone()
     if not row:
@@ -847,6 +1276,9 @@ async def receive_report(run_id: int, report: RunReport):
 
     if row["status"] in ("completed", "stopped", "failed"):
       return {"status": "ignored", "reason": "run already finished"}
+
+    if row["status"] == "paused":
+      return {"status": "ignored", "reason": "run is paused"}
 
     existing = {}
     if row["last_report"]:
